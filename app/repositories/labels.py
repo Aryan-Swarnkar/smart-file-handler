@@ -87,6 +87,16 @@ class LabelRepository:
             resolved.update({(name, kind): id for id, name, kind in fresh})
         return resolved
 
+    async def get_owned_label(
+        self, label_id: uuid.UUID, owner_id: uuid.UUID
+    ) -> Label | None:
+        """Filter lookup for search: a label is usable only by the account
+        that owns it. Labels never leak across users (they are per-user rows),
+        so "someone else's label id" and "no such label" must be the same
+        404 at the API edge."""
+        stmt = select(Label).where(Label.id == label_id, Label.user_id == owner_id)
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
     async def replace_file_labels(
         self,
         *,

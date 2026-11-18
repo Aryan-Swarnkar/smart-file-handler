@@ -82,3 +82,39 @@ surface; the alternative (opaque "invite pending" rows) is out of scope for v3
   that hides them from a grantee.
 - A quarantined or trashed target resolves to the same `404`, so a link never
   outlives the safety state of its target.
+
+## Search visibility (Phase 9)
+
+`GET /search` is a collection endpoint, so there is no object whose existence a
+`404` could protect: an actor who may not see a file gets an **empty page**,
+never a hint that something matched. The one exception is the two *resource*
+filters, where the id itself is the secret:
+
+- `folder_id` must be a folder the actor can already resolve (owned, granted, or
+  inside a granted subtree). An unreachable id - including a grant's *parent* or
+  *sibling* - is `404 not_found`, identical to an id that never existed.
+- `label` must be a label the **actor** owns. Labels are per-user rows, so
+  "somebody else's label id" and "no such label" are the same `404`.
+
+The visibility predicate is the same three-way rule `AccessService` applies
+(owned OR direct file grant OR inside a granted folder subtree), expressed as a
+set so it stays index-friendly. It is evaluated **per request** and never
+memoized: a revoked grant, a trashed folder, or a newly quarantined file
+disappears from the very next query (`tests/search/`, plus the live E2E).
+
+Two status rules differ from the browse endpoints on purpose:
+
+- `quarantined` is **hidden from search entirely** - a file whose bytes were
+  deleted for safety must not be discoverable by name.
+- `pending_upload` and `failed` remain searchable. A hit is a *pointer*, not a
+  grant: `GET /files/{id}` re-applies its own status rules, so listing the row
+  leaks nothing that browsing the folder would not.
+
+Payloads are metadata only - no presigned URL and no `ts_headline` snippet. A
+URL in a search response would be a second authorization surface with its own
+300-second lifetime; the client follows up with the endpoint that re-checks
+access when the bytes are actually requested.
+
+A query with neither a term nor a filter is `422 empty_query` rather than a
+listing, so `/search` cannot be turned into a "dump the drive" route with
+weaker guards than `/files`.

@@ -18,6 +18,7 @@ from app.services.auth import AuthService
 from app.services.file_service import FileService
 from app.services.folder_service import FolderService
 from app.services.public_link_service import PublicLinkService
+from app.services.search_service import SearchService
 from app.services.security import decode_access_token
 from app.services.sharing_service import SharingService
 from app.services.storage_service import StorageService
@@ -155,10 +156,15 @@ def public_link_service(
     return PublicLinkService(session, storage)
 
 
+def search_service(session: Annotated[AsyncSession, Depends(get_session)]) -> SearchService:
+    return SearchService(session)
+
+
 CurrentUser = Annotated[User, Depends(get_current_user)]
 AuthedService = Annotated[AuthService, Depends(auth_service)]
 FilesService = Annotated[FileService, Depends(files_service)]
 FoldersService = Annotated[FolderService, Depends(folders_service)]
 SharingApi = Annotated[SharingService, Depends(sharing_service)]
 PublicLinksApi = Annotated[PublicLinkService, Depends(public_link_service)]
+SearchApi = Annotated[SearchService, Depends(search_service)]
 RedisClient = Annotated[Redis, Depends(get_redis)]

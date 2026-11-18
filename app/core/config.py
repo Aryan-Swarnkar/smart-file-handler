@@ -66,6 +66,13 @@ class Settings(BaseSettings):
     LOGIN_RATELIMIT_PER_MINUTE: int = 10
     REGISTER_RATELIMIT_PER_MINUTE: int = 5
     REFRESH_RATELIMIT_PER_MINUTE: int = 30
+    # Phase 8: share-by-email can reveal whether an account exists (see
+    # docs/SECURITY.md) - throttled per sha256(email)+IP.
+    SHARE_EMAIL_RATELIMIT_PER_MINUTE: int = 20
+    # Phase 8: anonymous /s/{token} surface, keyed by token+IP. Strict on
+    # purpose: a public link is unauthenticated and password guessing lands
+    # here.
+    PUBLIC_LINK_RATELIMIT_PER_MINUTE: int = 60
 
     # --- infrastructure ------------------------------------------------------
     DATABASE_URL: str

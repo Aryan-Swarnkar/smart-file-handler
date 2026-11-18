@@ -90,3 +90,14 @@ def new_refresh_token() -> tuple[str, str]:
 
 def hash_refresh_token(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def new_share_token() -> tuple[str, str]:
+    """Public-link token: plaintext shown ONCE, sha256 hex stored (Phase 8).
+
+    Same construction as refresh tokens (256-bit URL-safe secret, only the
+    digest at rest) but a distinct name so the two lifetimes cannot be
+    confused at a call site.
+    """
+    raw = secrets.token_urlsafe(32)
+    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()

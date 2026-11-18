@@ -17,7 +17,9 @@ from app.db.session import get_session
 from app.services.auth import AuthService
 from app.services.file_service import FileService
 from app.services.folder_service import FolderService
+from app.services.public_link_service import PublicLinkService
 from app.services.security import decode_access_token
+from app.services.sharing_service import SharingService
 from app.services.storage_service import StorageService
 
 # auto_error=False: a missing Authorization header should raise OUR envelope
@@ -48,6 +50,38 @@ async def get_current_user(
     return user
 
 
+async def enforce_bucket_rate_limit(
+    request: Request,
+    redis: Redis,
+    *,
+    bucket: str,
+    key: str,
+    per_minute: int,
+    action: str,
+) -> None:
+    """Token-bucket gate for one request, keyed by sha256(key)+IP.
+
+    Generic form used by Phase 8 (share-by-email keys on the email; anonymous
+    links key on the token). Knobs are read at CALL time by the caller so
+    tests can raise a bucket's capacity via env; production sees one value per
+    request.
+    """
+    settings = get_settings()
+    limiter = TokenBucketLimiter(redis, settings.RATELIMIT_NAMESPACE)
+    ip = request.client.host if request.client else "unknown"
+    result = await limiter.hit(bucket, key, ip, per_minute)
+    if not result.allowed:
+        # Machines read the Retry-After header; humans read the body.
+        raise RateLimitedError(
+            message=(
+                f"Too many {action} attempts. "
+                f"You can try again in {format_retry_after(result.retry_after_seconds)}."
+            ),
+            details={"retry_after_seconds": result.retry_after_seconds},
+            headers={"Retry-After": str(result.retry_after_seconds)},
+        )
+
+
 async def enforce_auth_rate_limit(
     request: Request,
     redis: Redis,
@@ -64,10 +98,6 @@ async def enforce_auth_rate_limit(
     presented token (empty string -> shared ip-only sentinel bucket for
     garbage tokens).
 
-    The per-minute knob is read at CALL time (get_settings(), cache cleared
-    per test by conftest) so tests can raise a bucket's capacity via env;
-    production reads it once per request — same value every time.
-
     Behind a proxy `ip` is the proxy's IP unless X-Forwarded-For is trusted;
     that switch lands with the deployment phase.
     """
@@ -80,19 +110,14 @@ async def enforce_auth_rate_limit(
         per_minute = settings.REFRESH_RATELIMIT_PER_MINUTE
     else:  # pragma: no cover — call sites are typed to the three above
         raise ValueError(f"Unknown rate-limit bucket: {bucket!r}")
-    limiter = TokenBucketLimiter(redis, settings.RATELIMIT_NAMESPACE)
-    ip = request.client.host if request.client else "unknown"
-    result = await limiter.hit(bucket, email, ip, per_minute)
-    if not result.allowed:
-        # Machines read the Retry-After header; humans read the body.
-        raise RateLimitedError(
-            message=(
-                f"Too many {action} attempts. "
-                f"You can try again in {format_retry_after(result.retry_after_seconds)}."
-            ),
-            details={"retry_after_seconds": result.retry_after_seconds},
-            headers={"Retry-After": str(result.retry_after_seconds)},
-        )
+    await enforce_bucket_rate_limit(
+        request,
+        redis,
+        bucket=bucket,
+        key=email,
+        per_minute=per_minute,
+        action=action,
+    )
 
 
 def auth_service(session: Annotated[AsyncSession, Depends(get_session)]) -> AuthService:
@@ -119,7 +144,21 @@ def folders_service(session: Annotated[AsyncSession, Depends(get_session)]) -> F
     return FolderService(session)
 
 
+def sharing_service(session: Annotated[AsyncSession, Depends(get_session)]) -> SharingService:
+    return SharingService(session)
+
+
+def public_link_service(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    storage: Annotated[StorageService, Depends(get_storage)],
+) -> PublicLinkService:
+    return PublicLinkService(session, storage)
+
+
 CurrentUser = Annotated[User, Depends(get_current_user)]
 AuthedService = Annotated[AuthService, Depends(auth_service)]
 FilesService = Annotated[FileService, Depends(files_service)]
 FoldersService = Annotated[FolderService, Depends(folders_service)]
+SharingApi = Annotated[SharingService, Depends(sharing_service)]
+PublicLinksApi = Annotated[PublicLinkService, Depends(public_link_service)]
+RedisClient = Annotated[Redis, Depends(get_redis)]

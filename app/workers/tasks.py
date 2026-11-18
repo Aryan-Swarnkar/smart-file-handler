@@ -29,6 +29,7 @@ import asyncio
 import random
 import tempfile
 import uuid
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -46,6 +47,7 @@ from app.db.models import FileKind, FileStatus
 from app.repositories.files import FileFacts, FileRepository
 from app.repositories.outbox import OutboxRepository
 from app.repositories.quota import QuotaRepository
+from app.repositories.trash import PurgedFile, TrashRepository
 from app.services.storage_service import StorageService
 from app.workers.celery_app import celery_app
 from app.workers.errors import NonRetryableError  # re-exported for tests/FI:
@@ -254,6 +256,167 @@ async def _delete_object(storage_key: str) -> None:
         await storage.close()
 
 
+# --- Phase 10: batched trash purge -------------------------------------------
+# The API never deletes a folder's rows or objects inside the request. These
+# tasks delete files in PURGE_BATCH_SIZE transactions. Each transaction is
+# self-contained: DELETE ... RETURNING, quota release and storage.delete
+# outbox rows commit together, so a worker restart resumes at the next batch
+# and a committed batch always has its cleanup events (and vice versa).
+
+
+async def _release_and_announce(
+    session: AsyncSession, files: list[PurgedFile]
+) -> None:
+    """Per-owner quota release + one storage.delete event per deleted row.
+
+    Called in the SAME transaction as the DELETE that returned `files`.
+    """
+    totals: dict[uuid.UUID, int] = {}
+    for row in files:
+        # Quarantine already released this reservation; releasing again on
+        # purge would hand the owner free space (accounting drift).
+        if row.status == "quarantined":
+            continue
+        totals[row.user_id] = totals.get(row.user_id, 0) + row.size_bytes
+
+    quota = QuotaRepository(session)
+    for owner_id, total in totals.items():
+        if total == 0:
+            continue
+        released = await quota.release(owner_id, total)
+        if not released:
+            # Defensive: the reservation should still hold the counter.
+            logger.warning(
+                "purge_quota_release_guarded",
+                owner_id=str(owner_id),
+                size_bytes=total,
+            )
+
+    outbox = OutboxRepository(session)
+    for row in files:
+        await outbox.insert_event(
+            event_type="storage.delete",
+            payload={
+                "storage_key": row.storage_key,
+                "file_id": str(row.file_id),
+            },
+        )
+
+
+async def _purge_folder(folder_id: uuid.UUID) -> None:
+    """Delete a trashed folder's files batch by batch, then the folder row.
+
+    The root folder row is locked FOR UPDATE in every batch and must still be
+    trashed: a concurrent restore serializes behind the current batch and
+    turns the rest of the purge into a no-op. The folder row goes LAST so a
+    crash never cascades away files whose storage.delete events were not
+    written yet.
+    """
+    settings = get_settings()
+    batch_size = settings.PURGE_BATCH_SIZE
+    engine = _build_engine()
+    try:
+        factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        batches = 0
+        while True:
+            async with factory() as session:
+                repo = TrashRepository(session)
+                if not await repo.lock_trashed_folder(folder_id):
+                    await session.rollback()
+                    logger.info(
+                        "purge_folder_not_trashed", folder_id=str(folder_id)
+                    )
+                    return
+                files = await repo.delete_files_in_subtree_batch(
+                    folder_id=folder_id, limit=batch_size
+                )
+                if files:
+                    await _release_and_announce(session, files)
+                    await session.commit()
+                    batches += 1
+                    logger.info(
+                        "purge_folder_batch",
+                        folder_id=str(folder_id),
+                        files=len(files),
+                        batch=batches,
+                    )
+                    continue
+                removed = await repo.delete_folder_row(folder_id)
+                await session.commit()
+                logger.info(
+                    "purge_folder_done",
+                    folder_id=str(folder_id),
+                    files_batches=batches,
+                    folder_removed=removed,
+                )
+                return
+    finally:
+        await engine.dispose()
+
+
+async def _purge_file(file_id: uuid.UUID) -> None:
+    """Permanently remove one trashed file in a single transaction.
+
+    Conditional on ``deleted_at IS NOT NULL``: a restore that wins the race
+    makes this a no-op instead of destroying a live file.
+    """
+    engine = _build_engine()
+    try:
+        factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        async with factory() as session:
+            row = await TrashRepository(session).delete_file_if_trashed(file_id)
+            if row is None:
+                await session.rollback()
+                logger.info("purge_file_noop", file_id=str(file_id))
+                return
+            await _release_and_announce(session, [row])
+            await session.commit()
+        logger.info("purge_file_done", file_id=str(file_id))
+    finally:
+        await engine.dispose()
+
+
+def _run_purge_task(
+    task: _TaskLike,
+    raw_id: str,
+    handler: Callable[[uuid.UUID], Coroutine[Any, Any, None]],
+    *,
+    label: str,
+) -> None:
+    """Shared Celery body for purge_folder / purge_file.
+
+    Progress is committed per batch, so a retry (or a redelivery after a
+    killed worker) resumes. Exhausted retries are logged CRITICAL; the
+    retention sweeper re-enqueues trashed items on its next pass.
+    """
+    try:
+        item_id = uuid.UUID(raw_id)
+    except ValueError:
+        logger.error(f"{label}_bad_id", item_id=str(raw_id)[:64])
+        return
+    try:
+        asyncio.run(handler(item_id))
+    except Exception as exc:
+        if task.request.retries < task.max_retries:
+            countdown = _retry_countdown(task.request.retries)
+            logger.warning(
+                f"{label}_retrying",
+                item_id=str(item_id),
+                retries=task.request.retries,
+                countdown=round(countdown, 2),
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
+            raise task.retry(exc=exc, countdown=countdown) from exc
+        logger.critical(
+            f"{label}_failed",
+            item_id=str(item_id),
+            attempts=task.request.retries + 1,
+            error_type=type(exc).__name__,
+            error=str(exc)[:200],
+        )
+
+
 async def _mark_failed(file_id: uuid.UUID, reason: str) -> None:
     """Terminal `failed` write in its own engine/session."""
     engine = _build_engine()
@@ -345,15 +508,65 @@ def process_file(self: Any, file_id: str) -> None:
     _process_file_body(self, file_id)
 
 
-@celery_app.task(name="delete_object")
-def delete_object(storage_key: str) -> None:
+@celery_app.task(
+    bind=True,
+    name="delete_object",
+    max_retries=get_settings().CELERY_TASK_MAX_RETRIES,
+)
+def delete_object(self: Any, storage_key: str) -> None:
     """Remove one storage object — the worker side of `storage.delete`
     outbox rows (quarantine, and Phase 10's batched deletes). Idempotent:
-    a missing object is a no-op, so duplicate deliveries are harmless."""
+    a missing object is a no-op, so duplicate deliveries are harmless.
+
+    Retried like the purge tasks: a transient S3 error must not leak an
+    object that no row references any more (the row is already deleted by
+    the time this task runs).
+    """
     if not isinstance(storage_key, str) or not storage_key:
         # Poison message last-line defense: the relay dead-letters malformed
         # payloads before they get here; log loudly and stop.
         logger.error("delete_object_bad_storage_key", key=str(storage_key)[:100])
         return
-    asyncio.run(_delete_object(storage_key))
+    try:
+        asyncio.run(_delete_object(storage_key))
+    except Exception as exc:
+        if self.request.retries < self.max_retries:
+            countdown = _retry_countdown(self.request.retries)
+            logger.warning(
+                "delete_object_retrying",
+                storage_key=storage_key,
+                retries=self.request.retries,
+                countdown=round(countdown, 2),
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
+            raise self.retry(exc=exc, countdown=countdown) from exc
+        logger.critical(
+            "delete_object_failed",
+            storage_key=storage_key,
+            attempts=self.request.retries + 1,
+            error_type=type(exc).__name__,
+            error=str(exc)[:200],
+        )
+        return
     logger.info("object_deleted", storage_key=storage_key)
+
+
+@celery_app.task(
+    bind=True,
+    name="purge_folder",
+    max_retries=get_settings().CELERY_TASK_MAX_RETRIES,
+)
+def purge_folder(self: Any, folder_id: str) -> None:
+    """Permanently delete one trashed folder subtree (relay: folder.purge)."""
+    _run_purge_task(self, folder_id, _purge_folder, label="purge_folder")
+
+
+@celery_app.task(
+    bind=True,
+    name="purge_file",
+    max_retries=get_settings().CELERY_TASK_MAX_RETRIES,
+)
+def purge_file(self: Any, file_id: str) -> None:
+    """Permanently delete one trashed file (relay: file.purge)."""
+    _run_purge_task(self, file_id, _purge_file, label="purge_file")

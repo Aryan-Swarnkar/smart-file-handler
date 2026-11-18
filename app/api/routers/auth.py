@@ -71,7 +71,11 @@ async def login(
         payload.email,
         action="login",
     )
-    result = await service.login(payload.email, payload.password.get_secret_value())
+    result = await service.login(
+        payload.email,
+        payload.password.get_secret_value(),
+        ip=request.client.host if request.client else None,
+    )
     return TokenPair(
         access_token=result.access_token,
         refresh_token=result.refresh_token,

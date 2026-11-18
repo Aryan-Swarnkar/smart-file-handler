@@ -280,14 +280,23 @@ async def test_size_mismatch_releases_and_zeroes(
     assert await QuotaRepository(db).used_bytes(user.id) == 0
 
 
-async def test_delete_releases_reservation(
+async def test_delete_keeps_the_reservation_until_the_purge(
     client: AsyncClient, db: AsyncSession
 ) -> None:
+    """Phase 10: DELETE /files/{id} trashes a completed file, and the quota
+    stays charged while it sits in the trash (releasing at trash time would
+    let a user exceed the quota by trashing instead of purging). The worker
+    purge is the release point — driven directly here, no broker."""
+    from app.workers.tasks import _purge_file
+
     user, headers = await _register(db, client)
     resp = await _upload(client, headers, "doomed.txt", TXT_BYTES)
     assert resp.status_code == 202, resp.text
-    assert await QuotaRepository(db).used_bytes(user.id) == len(TXT_BYTES)
-    assert (
-        await client.delete(f"/files/{resp.json()['id']}", headers=headers)
-    ).status_code == 204
+    charged = len(TXT_BYTES)
+    assert await QuotaRepository(db).used_bytes(user.id) == charged
+    file_id = uuid.UUID(resp.json()["id"])
+    assert (await client.delete(f"/files/{file_id}", headers=headers)).status_code == 204
+    assert await QuotaRepository(db).used_bytes(user.id) == charged
+
+    await _purge_file(file_id)
     assert await QuotaRepository(db).used_bytes(user.id) == 0

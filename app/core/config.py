@@ -138,6 +138,11 @@ class Settings(BaseSettings):
     SWEEP_INTERVAL_SECONDS: int = 60
     STUCK_FILE_MINUTES: int = 10
     PENDING_SWEEP_GRACE_SECONDS: int = 60
+    # Phase 10: trash retention + purge batch size. The purge deletes files
+    # 500-per-transaction (rows, quota release and storage.delete events all
+    # in the same tx) so a worker restart resumes at the next batch.
+    TRASH_RETENTION_DAYS: int = 30
+    PURGE_BATCH_SIZE: int = 500
 
     # --- ClamAV (scan pipeline, Phase 7) -----------------------------------------
     CLAMAV_HOST: str = "localhost"

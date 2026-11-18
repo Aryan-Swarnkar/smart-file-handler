@@ -163,10 +163,34 @@ async def rename_file(
 @router.delete(
     "/{file_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    summary="Delete file (hard: row + stored object + quota release)",
+    summary="Delete: pending uploads are hard-deleted, completed files go to trash",
 )
 async def delete_file(
     file_id: uuid.UUID, user: CurrentUser, service: FilesService
 ) -> Response:
     await service.delete_file(user.id, file_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/{file_id}/trash",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Move a completed file to the trash (idempotent, owner-only)",
+)
+async def trash_file(
+    file_id: uuid.UUID, user: CurrentUser, service: FilesService
+) -> Response:
+    await service.trash(user.id, file_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/{file_id}/restore",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Restore a file from the trash (idempotent, owner-only)",
+)
+async def restore_file(
+    file_id: uuid.UUID, user: CurrentUser, service: FilesService
+) -> Response:
+    await service.restore(user.id, file_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

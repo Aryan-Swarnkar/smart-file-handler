@@ -118,3 +118,93 @@ access when the bytes are actually requested.
 A query with neither a term nor a filter is `422 empty_query` rather than a
 listing, so `/search` cannot be turned into a "dump the drive" route with
 weaker guards than `/files`.
+
+## Trash, purge, and the audit trail (Phase 10)
+
+**Trash is a flag, not a move.** `files.deleted_at` / `folders.deleted_at` are set
+on the *top-level item only*; descendants inherit the state through their ancestor
+chain. That single rule gives three properties:
+
+- A trashed subtree is **invisible to every non-owner** immediately, because
+  `AccessService`'s trash rule refuses to resolve a role through a trashed folder
+  (grant or not). The owner keeps access — the trash is theirs to restore.
+- The owner's *mutations* inside a trashed subtree return `422 trashed` /
+  `422 parent_trashed`, not `404`. This is deliberate: the owner is allowed to know
+  the item exists (it is in their trash), and a state conflict is the honest answer.
+  Non-owners get the same `404` they get for anything else they cannot see, so the
+  trash state never leaks to a grantee.
+- Trash and restore are **idempotent**: a repeated call is a no-op and writes no
+  second audit row. The one exception is a file trashed while it was still a
+  `pending_upload`: that call discards the row outright (see below), so a second
+  call finds nothing and returns `404`.
+
+`GET /trash` lists **top-level items only** — a file inside a trashed folder is not
+independently restorable, so surfacing it would offer an action that cannot work.
+Its cursor is opaque and tampered cursors are `422 bad_cursor`, so the listing
+cannot be used to probe another account's item ids.
+
+**Quota stays charged while trashed.** A file in the trash still occupies the bytes
+its reservation paid for; releasing at trash time would let a user exceed the quota
+by trashing instead of deleting. The reservation is released by the **purge**, and
+a quarantined row is *skipped* there because quarantine already released it — the
+one place a double release could otherwise hand out free space. Guarded release
+(`storage_used_bytes >= n`) is the second net: the counter can never go negative or
+steal another upload's reservation.
+
+**Permanent delete is asynchronous by design.** `DELETE /files/{id}` and
+`DELETE /trash/{type}/{id}` never delete bytes or (for folders) rows inside the
+request. The API writes `file.purge` / `folder.purge` to the outbox and returns
+`202`; the relay dispatches the worker, which removes rows in
+`PURGE_BATCH_SIZE` transactions, releasing quota and inserting one `storage.delete`
+outbox event **in the same transaction** as each batch. Two consequences worth
+recording:
+
+- **No row without its cleanup event, and no event without its row change.** The
+  transaction is the invariant; a crash between batches loses nothing and resumes
+  at the next one (tested by killing the worker 5 batches into a 5,000-file purge).
+- **A restored target wins.** Every purge statement is conditional on
+  `deleted_at IS NOT NULL` and the folder row is deleted *last*, so a restore that
+  races a purge serializes behind it and turns the rest of the purge into a no-op
+  instead of destroying a live subtree. A restore also deletes a purge event the
+  relay has not claimed yet, so the ordinary "delete, then undo" case never reaches
+  the worker at all; once a batch is in flight, the conditional deletes are the
+  bound (a restore can land between two batches — the rows already purged stay
+  purged, the rest of the subtree survives).
+
+Repeated purge requests are deduped while an unpublished event exists: pressing
+delete twice queues one job, not two. The item is only purgeable while it is a
+**top-level** trash entry owned by the caller; anything else (a live item, another
+user's item, a ghost id, a nested item) is the same `404`.
+
+**Audit trail.** Rows are written in the *same transaction* as the state change they
+describe, so a rolled-back action can never leave an audit row (and a committed one
+can never lose it): `auth.login`, `share.granted` / `share.role_changed` /
+`share.revoked`, link create/revoke, `file.trashed` / `file.restored` /
+`file.deleted` / `file.purged`, `folder.trashed` / `folder.restored` /
+`folder.purged`.
+
+- **Login is success-only** (`{ip, family_id}`). Failed passwords are *not* logged
+  here: the rate limiter already counts them without storing an email, and an
+  append-only table is a bad place to accumulate password guesses (no expiry path
+  exists — see `docs/SCALING.md`). The trade-off is that brute-force forensics live
+  in the rate-limit counters and logs, not in `audit_log`.
+- **Append-only by construction.** `AuditLogRepository` has an `insert` method and
+  nothing else; no update or delete path exists in the codebase. The FK to `users`
+  is `ON DELETE SET NULL`, so deleting an account preserves its history and blanks
+  only the actor.
+- **`*.purged` records the request, not the worker's completion.** `audit_log` is
+  user-action-shaped and the purge worker has no actor, so the row is written when
+  the owner asks for permanent deletion. A restore that cancels an unclaimed purge
+  therefore leaves a `*.purged` row describing a request that was undone; the
+  trailing `*.restored` row tells the whole story. The worker's own completion is
+  logged (`purge_folder_done` / `purge_file_done`), not audited.
+- **No audit purge.** The open question (may NULL-actor rows be purged?) is
+  unanswered, so no retention code exists for this table. Partitioning — the
+  mechanism that would make an eventual policy cheap — is planned in
+  `docs/SCALING.md`, not implemented.
+
+**Labels are per-user rows.** `GET /labels` and `GET /labels/{id}/files` are scoped
+by `labels.user_id`: another account's label id is indistinguishable from a ghost
+id (`404`), so the browse surface cannot be used to enumerate other users' labels or
+their file counts. Both listings are keyset-paginated and exclude trashed files and
+files inside trashed folders, matching the drive view.

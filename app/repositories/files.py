@@ -13,12 +13,27 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple, cast
 
-from sqlalchemy import delete, func, select, text, tuple_, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import File, FileKind, FileStatus
 from app.repositories.folders import MAX_TREE_DEPTH, FolderAccessRow
+
+# Folders whose own flag is set, plus every descendant (trash flags only the
+# top-level item, so descendants inherit the state through their ancestor).
+# Shared by the owner listing and "files by label" (Phase 10).
+TRASHED_FOLDERS_CTE = """
+WITH RECURSIVE trashed AS (
+    SELECT f.id
+    FROM folders f
+    WHERE f.deleted_at IS NOT NULL
+  UNION ALL
+    SELECT c.id
+    FROM folders c
+    JOIN trashed t ON c.parent_id = t.id
+)
+"""
 
 # Self at depth 1, walking UP while depth < cap — the FILE variant hangs the
 # chain off the file's folder_id via SUBSELECT: a NULL folder_id (top-level
@@ -144,25 +159,63 @@ class FileRepository:
         doc_topic: str | None = None,
         status: FileStatus | None = None,
     ) -> Page:
-        conditions = [File.user_id == user_id]
-        if kind is not None:
-            conditions.append(File.kind == kind)
-        if doc_topic is not None:
-            conditions.append(File.doc_topic == doc_topic)
-        if status is not None:
-            conditions.append(File.status == status)
-        if cursor is not None:
-            conditions.append(
-                tuple_(File.created_at, File.id) < tuple_(cursor[0], cursor[1])
-            )
+        """Live files of one owner, newest first.
 
-        stmt = (
-            select(File)
-            .where(*conditions)
-            .order_by(File.created_at.desc(), File.id.desc())
-            .limit(limit + 1)  # +1 → has_more probe, never an extra round-trip
+        "Live" means the row itself is not trashed AND no folder on its chain
+        is trashed: trash flags only the top-level item, so a file inside a
+        trashed folder still carries ``deleted_at IS NULL`` and must not leak
+        into the drive listing (Phase 10). The recursive CTE is evaluated
+        once per statement; the keyset predicate stays the (created_at, id)
+        row comparison the composite index serves.
+        """
+        sql = (
+            TRASHED_FOLDERS_CTE
+            + """
+SELECT fi.* FROM files fi
+WHERE fi.user_id = :user_id
+  AND fi.deleted_at IS NULL
+  AND (
+      fi.folder_id IS NULL
+      OR NOT EXISTS (SELECT 1 FROM trashed t WHERE t.id = fi.folder_id)
+  )
+  AND (CAST(:kind AS text) IS NULL OR fi.kind::text = CAST(:kind AS text))
+  AND (
+      CAST(:doc_topic AS text) IS NULL
+      OR fi.doc_topic = CAST(:doc_topic AS text)
+  )
+  AND (
+      CAST(:status AS text) IS NULL
+      OR fi.status::text = CAST(:status AS text)
+  )
+  AND (
+      CAST(:cursor_created AS timestamptz) IS NULL
+      OR (fi.created_at, fi.id) < (
+          CAST(:cursor_created AS timestamptz),
+          CAST(:cursor_id AS uuid)
+      )
+  )
+ORDER BY fi.created_at DESC, fi.id DESC
+LIMIT :limit
+"""
         )
-        rows = (await self._session.execute(stmt)).scalars().all()
+        rows = (
+            (
+                await self._session.execute(
+                    select(File).from_statement(text(sql)),
+                    {
+                        "user_id": user_id,
+                        "kind": kind.value if kind else None,
+                        "doc_topic": doc_topic,
+                        "status": status.value if status else None,
+                        "cursor_created": cursor[0] if cursor else None,
+                        "cursor_id": cursor[1] if cursor else None,
+                        "limit": limit + 1,
+                    },
+                )
+            )
+            .scalars()
+            .all()
+        )
         has_more = len(rows) > limit
         items: list[File] = list(rows[:limit])
         next_cursor = (
@@ -216,6 +269,24 @@ SELECT
         return FolderAccessRow(
             role=role, is_owner=row.is_owner, chain_trashed=row.chain_trashed
         )
+
+    async def folder_chain_trashed(self, file_id: uuid.UUID) -> bool:
+        """Is any FOLDER on this file's ancestor chain (including the file's
+        own folder) trashed? The file's own flag is deliberately excluded:
+        trash/restore distinguish "the file is trashed" (their own column)
+        from "an ancestor folder is trashed" (this probe). A top-level file
+        (folder_id NULL) has an empty chain → False."""
+        trashed = (
+            await self._session.execute(
+                text(
+                    FILE_CHAIN_SQL
+                    + "SELECT EXISTS ("
+                    "SELECT 1 FROM chain c WHERE c.deleted_at IS NOT NULL)"
+                ),
+                {"file_id": file_id, "max_depth": MAX_TREE_DEPTH},
+            )
+        ).scalar_one()
+        return bool(trashed)
 
     # --- Phase 6: state machine + sweeper ------------------------------------
     # Every transition is a conditional UPDATE: the rowcount is the race

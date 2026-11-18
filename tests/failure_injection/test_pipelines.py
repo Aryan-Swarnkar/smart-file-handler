@@ -91,12 +91,17 @@ def bomb_png(width: int = 60_000, height: int = 60_000) -> bytes:
 
 
 def run_delete_task(storage_key: str) -> None:
-    """delete_object's body asyncio.run()s — drive it in a thread."""
+    """delete_object's body asyncio.run()s — drive it in a thread.
+
+    The task is `bind=True` (it retries transient S3 failures), so it must be
+    invoked through `Task.run`, which binds `self`; calling the task object
+    directly would pass the storage key as `self`.
+    """
     caught: list[BaseException] = []
 
     def target() -> None:
         try:
-            tasks_module.delete_object(storage_key)
+            tasks_module.delete_object.run(storage_key)
         except BaseException as exc:
             caught.append(exc)
 
@@ -482,7 +487,12 @@ async def test_deleting_quarantined_file_never_double_releases(
     db: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Quarantine already released the reservation — the owner's delete of
-    the husk (still listed) must not release AGAIN (free-space drift)."""
+    the husk (still listed) must not release AGAIN (free-space drift).
+
+    Phase 10: DELETE /files/{id} trashes every completed row (quarantine is a
+    status, not an exception to the trash lifecycle), so the husk stays as a
+    restorable row until its purge. The purge skips quarantined rows when it
+    releases quota (asserted in tests/authz_matrix/test_purge.py)."""
     user = await seed_user_with_quota(db)
     assert await QuotaRepository(db).reserve(user.id, len(PLAIN_TEXT))
     file = await seed_file(
@@ -512,7 +522,11 @@ async def test_deleting_quarantined_file_never_double_releases(
         service = FileService(db, storage)
         await service.delete_file(user.id, file.id)
         assert await used_bytes(db, user.id) == 0  # no second release
-        assert await status_of(db, file.id) is None  # row gone
+        row = (
+            await db.execute(select(File).where(File.id == file.id))
+        ).scalar_one()
+        assert row.deleted_at is not None  # trashed, not hard-deleted
+        assert row.status is FileStatus.QUARANTINED
     finally:
         await db.rollback()  # discard the session's identity map
         await storage.close()
@@ -526,7 +540,10 @@ async def test_delete_labeled_file_cascades_associations(db: AsyncSession) -> No
     "tried to blank-out primary key column 'file_labels.file_id'" — the
     one-to-many default (SET NULL the child FK) is illegal for a PK member.
     With passive_deletes the DB's ON DELETE CASCADE removes the association
-    rows; the per-user Label rows survive (they are reusable)."""
+    rows; the per-user Label rows survive (they are reusable).
+
+    Phase 10: the row removal happens at PURGE (DELETE /files/{id} only
+    trashes), so the cascade is asserted after the purge worker's step."""
     user = await seed_user_with_quota(db)
     assert await QuotaRepository(db).reserve(user.id, len(PLAIN_TEXT))
     file = await seed_file(
@@ -551,6 +568,9 @@ async def test_delete_labeled_file_cascades_associations(db: AsyncSession) -> No
         await service.delete_file(user.id, file.id)  # used to raise AssertionError
     finally:
         await storage.close()
+
+    assert await status_of(db, file.id) is FileStatus.DONE  # trashed, not gone
+    await tasks_module._purge_file(file.id)
 
     assert await status_of(db, file.id) is None  # file row gone
     associations = (

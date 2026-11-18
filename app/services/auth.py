@@ -22,6 +22,7 @@ from app.db.models.folder import ROOT_FOLDER_NAME
 from app.repositories.folders import FolderRepository
 from app.repositories.refresh_tokens import RefreshTokenRepository
 from app.repositories.users import UserRepository
+from app.services.audit_service import AuditService
 from app.services.security import (
     create_access_token,
     dummy_verify,
@@ -63,6 +64,7 @@ class AuthService:
         self._users = UserRepository(session)
         self._tokens = RefreshTokenRepository(session)
         self._folders = FolderRepository(session)
+        self._audit = AuditService(session)
 
     async def register(self, email_raw: str, password: str) -> User:
         email = _normalize_email(email_raw)
@@ -90,7 +92,9 @@ class AuthService:
         logger.info("user_registered", user_id=str(user.id))
         return user
 
-    async def login(self, email_raw: str, password: str) -> LoginResult:
+    async def login(
+        self, email_raw: str, password: str, *, ip: str | None = None
+    ) -> LoginResult:
         email = _normalize_email(email_raw)
         user = await self._users.get_by_email(email)
         if user is None:
@@ -105,10 +109,18 @@ class AuthService:
         expires_at = datetime.now(UTC) + timedelta(days=get_settings().REFRESH_TOKEN_EXPIRE_DAYS)
         # A login mints the FIRST token of a NEW family: this session's future
         # rotations reuse this uuid, and a reuse attack revokes only it.
+        family_id = uuid.uuid4()
         await self._tokens.create(
-            user.id, refresh_hash, expires_at, family_id=uuid.uuid4()
+            user.id, refresh_hash, expires_at, family_id=family_id
         )
         access_token, expires_in = create_access_token(user.id)
+        # Success-only: failed attempts never reach this point, so the audit
+        # trail records sessions, not password guesses (Phase 10 decision).
+        await self._audit.record(
+            user.id,
+            "auth.login",
+            {"ip": ip, "family_id": str(family_id)},
+        )
         await self._session.commit()
         logger.info("user_login", user_id=str(user.id))
         return LoginResult(user.id, access_token, raw_refresh, expires_in)

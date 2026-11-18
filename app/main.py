@@ -19,9 +19,11 @@ from app.api.routers import (
     files,
     folders,
     health,
+    labels,
     public_links,
     search,
     sharing,
+    trash,
 )
 from app.core.config import Settings, get_settings
 from app.core.errors import install_error_handlers
@@ -93,6 +95,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(sharing.router)
     app.include_router(public_links.router)
     app.include_router(search.router)
+    app.include_router(trash.router)
+    app.include_router(labels.router)
 
     # Explicit route instead of mounting make_asgi_app(): a mount 307-redirects
     # /metrics -> /metrics/, which looks broken to curl and simple scrapers.

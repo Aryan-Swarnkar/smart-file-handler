@@ -39,7 +39,9 @@ from app.repositories.folders import (
     FolderRepository,
     decode_folder_cursor,
 )
+from app.repositories.outbox import OutboxRepository
 from app.services.access_service import AccessRole, AccessService, role_meets
+from app.services.audit_service import AuditService
 
 logger = get_logger(__name__)
 
@@ -51,6 +53,8 @@ class FolderService:
         self._session = session
         self._folders = FolderRepository(session)
         self._access = AccessService(session)
+        self._audit = AuditService(session)
+        self._outbox = OutboxRepository(session)
 
     # --- internal gates ---------------------------------------------------------
 
@@ -300,6 +304,11 @@ class FolderService:
                 "Restore the trashed ancestor folder first.", code="trashed"
             )
         folder.deleted_at = datetime.now(UTC)
+        await self._audit.record(
+            actor_id,
+            "folder.trashed",
+            {"folder_id": str(folder_id), "owner_id": str(folder.owner_id)},
+        )
         await self._session.commit()
         logger.info("folder_trashed", actor_id=str(actor_id), folder_id=str(folder_id))
 
@@ -319,6 +328,17 @@ class FolderService:
                 "Restore the trashed ancestor folder first.", code="parent_trashed"
             )
         folder.deleted_at = None
+        # Cancel a queued purge (the user undid the deletion). An event the
+        # relay already claimed cannot be recalled; the worker re-checks
+        # deleted_at before every batch and stops after the current one.
+        await self._outbox.delete_unpublished(
+            event_type="folder.purge", folder_id=folder_id
+        )
+        await self._audit.record(
+            actor_id,
+            "folder.restored",
+            {"folder_id": str(folder_id), "owner_id": str(folder.owner_id)},
+        )
         await self._session.commit()
         logger.info(
             "folder_restored", actor_id=str(actor_id), folder_id=str(folder_id)

@@ -17,11 +17,13 @@ from app.db.session import get_session
 from app.services.auth import AuthService
 from app.services.file_service import FileService
 from app.services.folder_service import FolderService
+from app.services.label_service import LabelService
 from app.services.public_link_service import PublicLinkService
 from app.services.search_service import SearchService
 from app.services.security import decode_access_token
 from app.services.sharing_service import SharingService
 from app.services.storage_service import StorageService
+from app.services.trash_service import TrashService
 
 # auto_error=False: a missing Authorization header should raise OUR envelope
 # (401 unauthorized), not FastAPI's default 403 "Not authenticated".
@@ -160,6 +162,14 @@ def search_service(session: Annotated[AsyncSession, Depends(get_session)]) -> Se
     return SearchService(session)
 
 
+def trash_service(session: Annotated[AsyncSession, Depends(get_session)]) -> TrashService:
+    return TrashService(session)
+
+
+def label_service(session: Annotated[AsyncSession, Depends(get_session)]) -> LabelService:
+    return LabelService(session)
+
+
 CurrentUser = Annotated[User, Depends(get_current_user)]
 AuthedService = Annotated[AuthService, Depends(auth_service)]
 FilesService = Annotated[FileService, Depends(files_service)]
@@ -167,4 +177,6 @@ FoldersService = Annotated[FolderService, Depends(folders_service)]
 SharingApi = Annotated[SharingService, Depends(sharing_service)]
 PublicLinksApi = Annotated[PublicLinkService, Depends(public_link_service)]
 SearchApi = Annotated[SearchService, Depends(search_service)]
+TrashApi = Annotated[TrashService, Depends(trash_service)]
+LabelsApi = Annotated[LabelService, Depends(label_service)]
 RedisClient = Annotated[Redis, Depends(get_redis)]

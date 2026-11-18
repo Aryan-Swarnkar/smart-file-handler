@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Sequence
 from typing import Any, NamedTuple, cast
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -92,18 +92,59 @@ class OutboxRepository:
         return result.rowcount
 
     async def has_unpublished_event(
-        self, *, event_type: str, file_id: uuid.UUID
+        self,
+        *,
+        event_type: str,
+        file_id: uuid.UUID | None = None,
+        folder_id: uuid.UUID | None = None,
     ) -> bool:
         """True while an unpublished event of this type still targets the
-        file — the sweeper's rescue dedupe (worker down for hours must not
-        stack hundreds of reprocess rows for the same file)."""
+        same row — the dedupe used by the sweeper's rescue (file.reprocess)
+        and by trash purge requests (file.purge / folder.purge). One target
+        key must be supplied; the payload is JSONB, so the comparison casts
+        the extracted text."""
+        if (file_id is None) == (folder_id is None):
+            raise ValueError("exactly one of file_id / folder_id is required")
+        key = "file_id" if file_id is not None else "folder_id"
+        target = file_id if file_id is not None else folder_id
         stmt = (
             select(Outbox.id)
             .where(
                 Outbox.event_type == event_type,
                 Outbox.published_at.is_(None),
-                Outbox.payload["file_id"].astext == str(file_id),
+                Outbox.payload[key].astext == str(target),
             )
             .limit(1)
         )
         return (await self._session.execute(stmt)).first() is not None
+
+    async def delete_unpublished(
+        self,
+        *,
+        event_type: str,
+        file_id: uuid.UUID | None = None,
+        folder_id: uuid.UUID | None = None,
+    ) -> int:
+        """Drop queued work for a target that no longer needs it.
+
+        Restore uses this to CANCEL a purge request that has not reached the
+        broker yet: the user asked for deletion and then undid it, so the
+        safest outcome is that the job never runs. A request the relay has
+        already claimed cannot be recalled — the worker's conditional
+        `deleted_at IS NOT NULL` check is the second line of defense there.
+        """
+        if (file_id is None) == (folder_id is None):
+            raise ValueError("exactly one of file_id / folder_id is required")
+        key = "file_id" if file_id is not None else "folder_id"
+        target = file_id if file_id is not None else folder_id
+        result = cast(
+            "CursorResult[Any]",
+            await self._session.execute(
+                delete(Outbox).where(
+                    Outbox.event_type == event_type,
+                    Outbox.published_at.is_(None),
+                    Outbox.payload[key].astext == str(target),
+                )
+            ),
+        )
+        return int(result.rowcount or 0)

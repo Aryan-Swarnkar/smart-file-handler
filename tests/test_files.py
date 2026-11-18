@@ -341,24 +341,35 @@ async def test_rename(client: AsyncClient, db: AsyncSession) -> None:
     assert row is not None and row.original_name == "vacation 2026.jpg"
 
 
-async def test_delete_removes_row_and_object(client: AsyncClient) -> None:
+async def test_delete_moves_the_file_to_the_trash(client: AsyncClient) -> None:
+    """Phase 10: DELETE /files/{id} trashes a completed file.
+
+    The row and the stored object survive until the purge (release + object
+    removal are covered by tests/authz_matrix/test_purge.py and the live E2E);
+    the subject here is the visible contract: hidden from the drive listing,
+    listed in /trash, still readable by its owner, restorable.
+    """
     headers = await _login(client)
     uploaded = await _upload(client, headers, "doomed.txt", TXT_BYTES)
     file_id = uploaded.json()["id"]
-    url_resp = await client.get(f"/files/{file_id}/url", headers=headers)
-    object_url = url_resp.json()["url"]
 
     resp = await client.delete(f"/files/{file_id}", headers=headers)
     assert resp.status_code == 204
 
-    assert (await client.get(f"/files/{file_id}", headers=headers)).status_code == 404
     listing = await client.get("/files", headers=headers)
     assert all(i["id"] != file_id for i in listing.json()["items"])
+    trash = await client.get("/trash", headers=headers)
+    assert any(i["id"] == file_id for i in trash.json()["items"])
 
-    # The stored object itself is gone from S3 (presigned GET must not 200).
-    async with AsyncClient() as real:
-        fetch = await real.get(object_url)
-    assert fetch.status_code != 200
+    # The owner keeps read access to a trashed row (the trash is theirs).
+    detail = await client.get(f"/files/{file_id}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["id"] == file_id
+
+    restored = await client.post(f"/files/{file_id}/restore", headers=headers)
+    assert restored.status_code == 204
+    listing = await client.get("/files", headers=headers)
+    assert any(i["id"] == file_id for i in listing.json()["items"])
 
 
 # --- presign endpoint (public vs internal) --------------------------------------

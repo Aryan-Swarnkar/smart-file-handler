@@ -12,14 +12,66 @@ referees that race.
 
 from __future__ import annotations
 
+import base64
 import uuid
+from datetime import datetime
 from typing import NamedTuple
 
-from sqlalchemy import delete, insert, select
+from sqlalchemy import delete, insert, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import FileLabel, Label, LabelKind
+from app.db.models import File, FileLabel, Label, LabelKind
+from app.repositories.files import Page, encode_cursor
+
+# Files whose folder chain is trashed (trash flags only the top item) stay
+# out of label counts and label browse (Phase 10).
+_TRASHED_FOLDERS_CTE = """
+WITH RECURSIVE trashed AS (
+    SELECT f.id
+    FROM folders f
+    WHERE f.deleted_at IS NOT NULL
+  UNION ALL
+    SELECT c.id
+    FROM folders c
+    JOIN trashed t ON c.parent_id = t.id
+)
+"""
+
+
+class LabelRow(NamedTuple):
+    id: uuid.UUID
+    name: str
+    kind: str
+    file_count: int
+
+
+class LabelPage(NamedTuple):
+    items: list[LabelRow]
+    next_cursor: str | None
+
+
+class LabelCursor(NamedTuple):
+    """Keyset position in the (name ASC, id ASC) label listing."""
+
+    name: str
+    label_id: uuid.UUID
+
+
+def encode_label_cursor(name: str, label_id: uuid.UUID) -> str:
+    raw = f"l:{name}|{label_id}"
+    return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+
+def decode_label_cursor(cursor: str) -> LabelCursor:
+    padded = cursor + "=" * (-len(cursor) % 4)
+    raw = base64.urlsafe_b64decode(padded.encode()).decode()
+    head, _, id_part = raw.rpartition("|")
+    prefix, _, name = head.partition(":")
+    if prefix != "l":
+        raise ValueError("not a label cursor")
+    return LabelCursor(name=name, label_id=uuid.UUID(id_part))
+
 
 
 class LabelEntry(NamedTuple):
@@ -117,3 +169,130 @@ class LabelRepository:
             ],
         )
         return len(entries)
+
+    # --- browse (Phase 10) ----------------------------------------------------
+
+    async def list_page(
+        self,
+        *,
+        owner_id: uuid.UUID,
+        limit: int,
+        cursor: LabelCursor | None,
+    ) -> LabelPage:
+        """The owner's labels, name ASC, each with the count of LIVE files
+        carrying it. Labels are per-user rows, so the ownership predicate is
+        the whole access check."""
+        sql = (
+            _TRASHED_FOLDERS_CTE
+            + """
+SELECT
+    l.id,
+    l.name,
+    l.kind::text AS kind,
+    (
+        SELECT count(*)
+        FROM file_labels fl
+        JOIN files fi ON fi.id = fl.file_id
+        WHERE fl.label_id = l.id
+          AND fi.deleted_at IS NULL
+          AND (
+              fi.folder_id IS NULL
+              OR NOT EXISTS (
+                  SELECT 1 FROM trashed t WHERE t.id = fi.folder_id
+              )
+          )
+    ) AS file_count
+FROM labels l
+WHERE l.user_id = :owner_id
+  AND (
+      CAST(:cursor_name AS text) IS NULL
+      OR (l.name, l.id) > (CAST(:cursor_name AS text), CAST(:cursor_id AS uuid))
+  )
+ORDER BY l.name ASC, l.id ASC
+LIMIT :limit
+"""
+        )
+        rows = (
+            (
+                await self._session.execute(
+                    text(sql),
+                    {
+                        "owner_id": owner_id,
+                        "cursor_name": cursor.name if cursor else None,
+                        "cursor_id": cursor.label_id if cursor else None,
+                        "limit": limit + 1,
+                    },
+                )
+            )
+            .mappings()
+            .all()
+        )
+        has_more = len(rows) > limit
+        items = [
+            LabelRow(id=r["id"], name=r["name"], kind=r["kind"], file_count=r["file_count"])
+            for r in rows[:limit]
+        ]
+        next_cursor = (
+            encode_label_cursor(items[-1].name, items[-1].id) if has_more else None
+        )
+        return LabelPage(items=items, next_cursor=next_cursor)
+
+    async def list_files_page(
+        self,
+        *,
+        actor_id: uuid.UUID,
+        label_id: uuid.UUID,
+        limit: int,
+        cursor: tuple[datetime, uuid.UUID] | None,
+    ) -> Page:
+        """Newest-first live files carrying one label. The label's ownership
+        is checked by the service; the user_id predicate keeps the SQL safe
+        on its own (labels attach only to their owner's files)."""
+        sql = (
+            _TRASHED_FOLDERS_CTE
+            + """
+SELECT fi.* FROM files fi
+WHERE fi.user_id = :actor_id
+  AND fi.deleted_at IS NULL
+  AND (
+      fi.folder_id IS NULL
+      OR NOT EXISTS (SELECT 1 FROM trashed t WHERE t.id = fi.folder_id)
+  )
+  AND EXISTS (
+      SELECT 1 FROM file_labels fl
+      WHERE fl.file_id = fi.id AND fl.label_id = :label_id
+  )
+  AND (
+      CAST(:cursor_created AS timestamptz) IS NULL
+      OR (fi.created_at, fi.id) < (
+          CAST(:cursor_created AS timestamptz),
+          CAST(:cursor_id AS uuid)
+      )
+  )
+ORDER BY fi.created_at DESC, fi.id DESC
+LIMIT :limit
+"""
+        )
+        rows = (
+            (
+                await self._session.execute(
+                    select(File).from_statement(text(sql)),
+                    {
+                        "actor_id": actor_id,
+                        "label_id": label_id,
+                        "cursor_created": cursor[0] if cursor else None,
+                        "cursor_id": cursor[1] if cursor else None,
+                        "limit": limit + 1,
+                    },
+                )
+            )
+            .scalars()
+            .all()
+        )
+        has_more = len(rows) > limit
+        items: list[File] = list(rows[:limit])
+        next_cursor = (
+            encode_cursor(items[-1].created_at, items[-1].id) if has_more else None
+        )
+        return Page(items=items, next_cursor=next_cursor)
+

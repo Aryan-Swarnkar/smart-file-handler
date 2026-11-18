@@ -52,9 +52,12 @@ logger = get_logger(__name__)
 # The relay's task-mapping. `file.*` events carry file_id (the state
 # machine re-derives everything else from the row); `storage.delete` carries
 # the storage_key itself (Phase 7 quarantine; Phase 10 batched deletes).
-# Anything unmapped, or a payload missing its key, is dead-lettered by log —
-# never silently dropped, never churned forever.
+# `folder.purge` / `file.purge` carry the target id (Phase 10: the worker
+# batches the actual row/object removal). Anything unmapped, or a payload
+# missing its key, is dead-lettered by log — never silently dropped, never
+# churned forever.
 FILE_EVENTS: tuple[str, ...] = ("file.uploaded", "file.reprocess")
+PURGE_EVENTS: dict[str, str] = {"folder.purge": "purge_folder", "file.purge": "purge_file"}
 
 
 def _build_send(claim: OutboxClaim) -> tuple[str, dict[str, str]] | None:
@@ -65,6 +68,15 @@ def _build_send(claim: OutboxClaim) -> tuple[str, dict[str, str]] | None:
         file_id = payload.get("file_id")
         if isinstance(file_id, str) and file_id:
             return "process_file", {"file_id": file_id}
+        logger.error(
+            "relay_malformed_payload", outbox_id=claim.id, event_type=claim.event_type
+        )
+        return None
+    if claim.event_type in PURGE_EVENTS:
+        key = "folder_id" if claim.event_type == "folder.purge" else "file_id"
+        item_id = payload.get(key)
+        if isinstance(item_id, str) and item_id:
+            return PURGE_EVENTS[claim.event_type], {key: item_id}
         logger.error(
             "relay_malformed_payload", outbox_id=claim.id, event_type=claim.event_type
         )

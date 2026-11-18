@@ -22,7 +22,14 @@ Phase 5 business rules (locked with the user):
   guarded by a conditional UPDATE WHERE status='pending_upload' —
   concurrent completers race to exactly one winner (one outbox row), the
   losers no-op. 202. No Celery enqueue (relay = Phase 6).
-- delete: S3 first (idempotent), then release + row delete in one tx.
+- delete: a pending_upload row is hard-deleted (S3 first, then quota + row
+  in one tx); every other status becomes a soft delete (trash) so the owner
+  can restore it. Permanent removal is Phase 10's DELETE /trash/{type}/{id},
+  which only asks the outbox for a worker purge.
+- trashed files keep their metadata and presigned URL FOR THE OWNER; every
+  non-owner sees 404 (the AccessService trash rule) and owner mutations
+  return 422 `trashed` until restore. Quota stays charged while trashed and
+  is released by the purge worker, never by the trash request.
 - Behavior change vs Phase 2 (documented in PROGRESS.md): kind=other no
   longer completes to DONE inline — everything transitions to `uploaded`
   and the worker (Phase 6/7) finishes it; complete is 202, not 200.
@@ -50,6 +57,7 @@ from app.repositories.outbox import OutboxRepository
 from app.repositories.quota import QuotaRepository
 from app.schemas.files import FileInitOut
 from app.services.access_service import AccessRole, AccessService, role_meets
+from app.services.audit_service import AuditService
 from app.services.sniffing import (
     SNIFF_SAMPLE_BYTES,
     is_rejected_markup,
@@ -91,6 +99,7 @@ class FileService:
         self._idem = IdempotencyRepository(session)
         self._outbox = OutboxRepository(session)
         self._access = AccessService(session)
+        self._audit = AuditService(session)
         self._storage = storage
 
     # --- init -----------------------------------------------------------------
@@ -219,9 +228,15 @@ class FileService:
         file = await self._files.get_fresh(file_id)
         if file is None:
             raise NotFoundError("File not found.")
-        role = await self._access.resolve_role(actor_id, file)
+        role, chain_trashed = await self._access.resolve_file_access(
+            actor_id, file.id
+        )
         if not role_meets(role, AccessRole.EDITOR):
             raise NotFoundError("File not found.")
+        if chain_trashed:
+            raise DomainValidationError(
+                "File is in the trash (restore it first).", code="trashed"
+            )
 
         if file.status is not FileStatus.PENDING_UPLOAD:
             # Idempotent no-op: already completed (possibly by a concurrent
@@ -400,35 +415,138 @@ class FileService:
 
     # --- mutate -----------------------------------------------------------------
 
-    async def rename(self, actor_id: uuid.UUID, file_id: uuid.UUID, new_name: str) -> File:
+    async def _require_mutable_owner(
+        self, actor_id: uuid.UUID, file_id: uuid.UUID
+    ) -> File:
+        """Fresh row + owner-only + live chain — the gate for mutating a file
+        that is not itself the trash operation. Non-owners resolve to None
+        (404) on a trashed chain; the trashed branch is therefore owner-only,
+        a state conflict (422), never an access denial."""
         file = await self._files.get_fresh(file_id)
         if file is None:
             raise NotFoundError("File not found.")
-        await self._access.require_role(actor_id, file, AccessRole.OWNER)
+        role, chain_trashed = await self._access.resolve_file_access(
+            actor_id, file_id
+        )
+        if not role_meets(role, AccessRole.OWNER):
+            raise NotFoundError("File not found.")
+        if chain_trashed:
+            raise DomainValidationError(
+                "File is in the trash (restore it first).", code="trashed"
+            )
+        return file
+
+    async def rename(self, actor_id: uuid.UUID, file_id: uuid.UUID, new_name: str) -> File:
+        file = await self._require_mutable_owner(actor_id, file_id)
         file.original_name = sanitize_filename(new_name)
         await self._session.commit()
         logger.info("file_renamed", actor_id=str(actor_id), file_id=str(file_id))
         return file
 
     async def delete_file(self, actor_id: uuid.UUID, file_id: uuid.UUID) -> None:
+        """DELETE /files/{id}. A pending upload has no visible value in the
+        trash, so it is removed for real (the quota reservation must not sit
+        until the next sweep); a completed file is soft-deleted and follows
+        the normal trash/restore/purge lifecycle."""
         file = await self._files.get_fresh(file_id)
         if file is None:
             raise NotFoundError("File not found.")
-        await self._access.require_role(actor_id, file, AccessRole.OWNER)
+        role, _ = await self._access.resolve_file_access(actor_id, file_id)
+        if not role_meets(role, AccessRole.OWNER):
+            raise NotFoundError("File not found.")
+
+        if file.status is not FileStatus.PENDING_UPLOAD:
+            await self.trash(actor_id, file_id)
+            return
+
         # S3 first: if storage errors, the row survives and the client can
         # retry (S3 delete is idempotent). DB last: a committed row must never
         # point at an object we failed to delete.
         await self._storage.delete(file.storage_key)
-        # Release the reservation (completed files charge used bytes; pending
-        # rows hold their init reservation). A failed complete already
-        # released AND zeroed size_bytes → this is a 0-byte no-op for them.
-        # Quarantined rows were released by the quarantine transaction —
-        # releasing again here would hand the user free space (guarded
-        # release cannot go negative, but accounting would drift).
-        if file.status is not FileStatus.QUARANTINED:
-            await self._quota.release(file.user_id, file.size_bytes)
+        # Pending rows hold their init reservation (a failed complete already
+        # released AND zeroed size_bytes → this is a 0-byte no-op).
+        await self._quota.release(file.user_id, file.size_bytes)
         await self._files.delete(file)
+        await self._audit.record(
+            actor_id,
+            "file.deleted",
+            {
+                "file_id": str(file_id),
+                "owner_id": str(file.user_id),
+                "size_bytes": file.size_bytes,
+                "hard": True,
+            },
+        )
         await self._session.commit()
         logger.info(
-            "file_deleted", actor_id=str(actor_id), file_id=str(file_id)
+            "file_deleted", actor_id=str(actor_id), file_id=str(file_id), hard=True
         )
+
+    # --- trash / restore --------------------------------------------------------
+
+    async def trash(self, actor_id: uuid.UUID, file_id: uuid.UUID) -> None:
+        """Soft-delete the file (deleted_at on THIS row only). Idempotent;
+        owner-only. A file inside a trashed folder is already hidden by its
+        ancestor and cannot be a top-level trash entry, so trashing it is a
+        422 until the folder is restored."""
+        file = await self._files.get_fresh(file_id)
+        if file is None:
+            raise NotFoundError("File not found.")
+        role, _ = await self._access.resolve_file_access(actor_id, file_id)
+        if not role_meets(role, AccessRole.OWNER):
+            raise NotFoundError("File not found.")
+        if file.deleted_at is not None:
+            return  # already trashed — idempotent no-op
+        if file.status is FileStatus.PENDING_UPLOAD:
+            # No bytes exist yet and the row holds a quota reservation: a
+            # trashed pending upload would keep that reservation until the
+            # 30-day retention purge, so trash means "discard it now".
+            await self.delete_file(actor_id, file_id)
+            return
+        if await self._files.folder_chain_trashed(file_id):
+            raise DomainValidationError(
+                "Restore the trashed ancestor folder first.", code="trashed"
+            )
+        file.deleted_at = datetime.now(UTC)
+        await self._audit.record(
+            actor_id,
+            "file.trashed",
+            {
+                "file_id": str(file_id),
+                "owner_id": str(file.user_id),
+                "size_bytes": file.size_bytes,
+            },
+        )
+        await self._session.commit()
+        logger.info("file_trashed", actor_id=str(actor_id), file_id=str(file_id))
+
+    async def restore(self, actor_id: uuid.UUID, file_id: uuid.UUID) -> None:
+        """Clear deleted_at. Idempotent; refuses while the file's folder (or
+        any ancestor) is still trashed — restore top-down or the file comes
+        back invisible."""
+        file = await self._files.get_fresh(file_id)
+        if file is None:
+            raise NotFoundError("File not found.")
+        role, _ = await self._access.resolve_file_access(actor_id, file_id)
+        if not role_meets(role, AccessRole.OWNER):
+            raise NotFoundError("File not found.")
+        if file.deleted_at is None:
+            return  # not trashed — idempotent no-op
+        if await self._files.folder_chain_trashed(file_id):
+            raise DomainValidationError(
+                "Restore the trashed ancestor folder first.", code="parent_trashed"
+            )
+        file.deleted_at = None
+        # Cancel a purge the user asked for and then undid, as long as the
+        # relay has not claimed it yet (after that the worker's
+        # `deleted_at IS NOT NULL` predicates stop it at the next batch).
+        await self._outbox.delete_unpublished(
+            event_type="file.purge", file_id=file_id
+        )
+        await self._audit.record(
+            actor_id,
+            "file.restored",
+            {"file_id": str(file_id), "owner_id": str(file.user_id)},
+        )
+        await self._session.commit()
+        logger.info("file_restored", actor_id=str(actor_id), file_id=str(file_id))

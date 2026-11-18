@@ -18,8 +18,10 @@ failure in one never blocks the others — each commits its own transactions):
    CRITICAL log (the pathological complete-in-grace-window interleave).
 3. Purge expired idempotency_keys (the model docstring assigns this here;
    without it the replay table grows unbounded).
-
-Trash purge (30 days) is Phase 10 — deliberately absent here.
+4. Retention: top-level trashed items older than TRASH_RETENTION_DAYS get a
+   `folder.purge` / `file.purge` outbox event (deduped while unpublished) —
+   the relay then dispatches the worker's batched purge. The sweep writes
+   events only, never calls the purge task directly (rule 4).
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ from app.repositories.files import ExpiredPending, FileRepository, StuckFile
 from app.repositories.idempotency import IdempotencyRepository
 from app.repositories.outbox import OutboxRepository
 from app.repositories.quota import QuotaRepository
+from app.repositories.trash import TrashRepository
 from app.services.storage_service import StorageService
 from app.workers.celery_app import celery_app
 from app.workers.pause import pipeline_clear
@@ -151,6 +154,47 @@ async def _delete_expired_idempotency_keys(
     return deleted
 
 
+async def _enqueue_expired_trash(factory: async_sessionmaker[AsyncSession]) -> int:
+    """Retention clause: ask the worker to purge trash older than the window.
+
+    Only outbox rows are written here. While the worker is down ONE
+    unpublished event per item is enough (the relay republishes it until
+    delivered), so the sweep does not stack duplicates.
+    """
+    settings = get_settings()
+    async with factory() as session:
+        candidates = await TrashRepository(session).select_expired_trash(
+            retention_days=settings.TRASH_RETENTION_DAYS,
+            limit=100,
+        )
+
+    enqueued = 0
+    for item_type, item_id, owner_id in candidates:
+        async with factory() as session:
+            outbox = OutboxRepository(session)
+            event_type = f"{item_type}.purge"
+            if await outbox.has_unpublished_event(
+                event_type=event_type,
+                folder_id=item_id if item_type == "folder" else None,
+                file_id=item_id if item_type == "file" else None,
+            ):
+                await session.rollback()
+                continue
+            await outbox.insert_event(
+                event_type=event_type,
+                payload={
+                    f"{item_type}_id": str(item_id),
+                    "owner_id": str(owner_id),
+                    "reason": "retention",
+                },
+            )
+            await session.commit()
+            enqueued += 1
+    if enqueued:
+        logger.info("sweep_expired_trash_enqueued", count=enqueued)
+    return enqueued
+
+
 async def _sweep() -> dict[str, int]:
     engine: AsyncEngine = create_async_engine(
         get_settings().DATABASE_URL, poolclass=NullPool
@@ -161,6 +205,7 @@ async def _sweep() -> dict[str, int]:
             "rescued": await _rescue_stuck_files(factory),
             "expired_reaped": await _expire_pending_uploads(factory),
             "idem_keys_deleted": await _delete_expired_idempotency_keys(factory),
+            "expired_trash_enqueued": await _enqueue_expired_trash(factory),
         }
     finally:
         await engine.dispose()

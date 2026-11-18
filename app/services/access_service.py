@@ -90,6 +90,18 @@ class AccessService:
         row = await self._folders.resolve_folder_role(folder_id, actor_id)
         return self._effective(row), row.chain_trashed
 
+    async def resolve_file_access(
+        self, actor_id: uuid.UUID, file_id: uuid.UUID
+    ) -> tuple[AccessRole | None, bool]:
+        """File counterpart of resolve_folder_access (Phase 10).
+
+        The trashed flag covers the file's own ``deleted_at`` OR any trashed
+        folder on its chain. Mutation gates use it for 422 on the OWNER while
+        non-owners already resolve to None (→ 404) through the trash rule.
+        """
+        row = await self._files.resolve_file_role(file_id, actor_id)
+        return self._effective(row), row.chain_trashed
+
     async def require_role(
         self,
         actor_id: uuid.UUID,

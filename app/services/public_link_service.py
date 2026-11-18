@@ -17,6 +17,11 @@ Scope rules:
 - allow_download=False: images stay viewable inline (rendering is not a
   download); non-images return metadata only with no URL, and an explicit
   download request is 403.
+- anonymous visibility (Phase 8.5): a file is exposed only when its status is
+  NOT quarantined / pending_upload / failed. The owner's own views keep the
+  looser rule (upload state is theirs to poll); a public viewer must never be
+  handed a presigned URL for bytes that are absent, unsafe or permanently
+  broken.
 """
 
 from __future__ import annotations
@@ -97,12 +102,21 @@ class PublicLinkService:
         return folder
 
     async def _live_file(self, file_id: uuid.UUID) -> File:
-        """A link never outlives the target's safety state: deleted,
-        quarantined and trashed-chain files are all the same 404."""
+        """A link never outlives the target's safety/availability state.
+
+        Deleted, trashed-chain, quarantined, still-uploading and failed files
+        are all the same 404: a public viewer must never receive a presigned
+        URL that points at bytes which do not exist or must not be served
+        (Phase 8.5 visibility rule; the owner's own views are unchanged).
+        """
         file = await self._files.get_fresh(file_id)
         if file is None or file.deleted_at is not None:
             raise NotFoundError("Resource not found.")
-        if file.status is FileStatus.QUARANTINED:
+        if file.status in (
+            FileStatus.QUARANTINED,
+            FileStatus.PENDING_UPLOAD,
+            FileStatus.FAILED,
+        ):
             raise NotFoundError("Resource not found.")
         if file.folder_id is not None and await self._folders.trashed_in_chain(
             file.folder_id

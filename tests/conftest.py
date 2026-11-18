@@ -30,6 +30,7 @@ os.environ.setdefault("LOG_FORMAT", "json")
 from collections.abc import AsyncGenerator, Generator
 
 import pytest
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
 from sqlalchemy import text
@@ -102,11 +103,20 @@ async def _pause_dev_pipeline() -> AsyncGenerator[None, None]:
 
 
 @pytest.fixture
-async def client() -> AsyncGenerator[AsyncClient, None]:
+async def app_and_client() -> AsyncGenerator[tuple[FastAPI, AsyncClient], None]:
+    """The app object alongside a client — needed by tests that mutate
+    `app.state` (e.g. the Phase 8.5 Redis-down fail-open check)."""
     app = create_app()
     # httpx ASGITransport does NOT run lifespan; do it explicitly so
     # startup/shutdown (e.g. app.state.redis) is exercised like in prod.
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
-            yield ac
+            yield app, ac
+
+
+@pytest.fixture
+async def client(
+    app_and_client: tuple[FastAPI, AsyncClient],
+) -> AsyncGenerator[AsyncClient, None]:
+    yield app_and_client[1]

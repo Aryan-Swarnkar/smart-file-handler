@@ -1,12 +1,16 @@
 """Anonymous public-link routes: GET /s/{token} and descendants (Phase 8).
 
 View-only. Revoked/expired/wrong-password/unknown -> identical 404. No
-caching of link validity; Referrer-Policy: no-referrer; strict IP+token
-rate limit; downloads are 5-minute presigned GETs.
+caching of link validity; strict IP+token rate limit; downloads are 5-minute
+presigned GETs.
 
 The password travels per request as ?pw= (no cookie/session), so a revoked
 link cannot be kept alive by client state. The token appears only in the URL
 path; no response body or error message echoes it.
+
+Hardening headers (Referrer-Policy / Cache-Control / X-Content-Type-Options)
+are applied to EVERY /s/ response by `core.security_headers` middleware —
+including the ones these handlers never produce (404/403/422/429).
 """
 
 from __future__ import annotations
@@ -14,7 +18,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Query, Request
 
 from app.api.deps import (
     PublicLinksApi,
@@ -33,14 +37,6 @@ from app.schemas.sharing import (
 )
 
 router = APIRouter(prefix="/s", tags=["public"])
-
-
-def _harden(response: Response) -> None:
-    """The token lives in the URL path: it must not leak via Referer, and a
-    revocation must never be outrun by a cache."""
-    response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["X-Content-Type-Options"] = "nosniff"
 
 
 async def _limit(request: Request, redis: RedisClient, token: str) -> None:
@@ -73,7 +69,6 @@ def _folder_out(folder: Folder) -> PublicFolderOut:
 )
 async def get_link_root(
     token: str,
-    response: Response,
     service: PublicLinksApi,
     request: Request,
     redis: RedisClient,
@@ -81,7 +76,6 @@ async def get_link_root(
 ) -> PublicRootOut:
     await _limit(request, redis, token)
     root = await service.get_root(token, pw)
-    _harden(response)
     if root.folder is not None:
         return PublicRootOut(
             kind="folder",
@@ -113,7 +107,6 @@ async def get_link_root(
 async def get_link_folder(
     token: str,
     folder_id: uuid.UUID,
-    response: Response,
     service: PublicLinksApi,
     request: Request,
     redis: RedisClient,
@@ -125,7 +118,6 @@ async def get_link_folder(
     view = await service.get_folder(
         token, pw, folder_id=folder_id, limit=limit, cursor=cursor
     )
-    _harden(response)
     return PublicFolderContentsOut(
         folder=_folder_out(view.folder),
         items=[
@@ -152,7 +144,6 @@ async def get_link_folder(
 async def get_link_file(
     token: str,
     file_id: uuid.UUID,
-    response: Response,
     service: PublicLinksApi,
     request: Request,
     redis: RedisClient,
@@ -163,7 +154,6 @@ async def get_link_file(
     view = await service.get_file(
         token, pw, file_id=file_id, download=download
     )
-    _harden(response)
     file = view.file
     return PublicFileOut(
         id=file.id,

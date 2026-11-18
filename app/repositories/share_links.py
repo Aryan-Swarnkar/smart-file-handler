@@ -48,9 +48,11 @@ class EntryCursor(NamedTuple):
     item_id: uuid.UUID
 
 
-# Children of one folder, folders and files interleaved, live rows only and
-# quarantined files hidden (their detail 404s). Wrapped so the keyset predicate
-# can see the computed `name` alias.
+# Children of one folder, folders and files interleaved, live rows only.
+# Anonymous visibility is stricter than the owner's listing (Phase 8.5): a
+# public link only surfaces files the pipeline can actually serve, so
+# quarantined (unsafe), pending_upload (no verified bytes yet, presigned URL
+# would 404 at S3) and failed (permanently broken) are all hidden.
 _CHILDREN_SQL = """
 SELECT * FROM (
     SELECT
@@ -77,7 +79,7 @@ SELECT * FROM (
     FROM files fi
     WHERE fi.folder_id = :folder_id
       AND fi.deleted_at IS NULL
-      AND fi.status <> 'quarantined'
+      AND fi.status NOT IN ('quarantined', 'pending_upload', 'failed')
 ) AS entries
 """
 

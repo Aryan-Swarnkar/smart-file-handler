@@ -41,9 +41,31 @@ surface; the alternative (opaque "invite pending" rows) is out of scope for v3
   guessed token reveals nothing about whether it ever existed.
 - Link validity is never cached: every request re-reads the row and the target
   (and its ancestor chain), so revocation and trash apply on the next request.
-- Anonymous responses set `Cache-Control: no-store` and
-  `Referrer-Policy: no-referrer`; the token lives in the URL path, so it must
-  not leak to third-party origins or caches.
+- **Presigned URLs already issued keep working until they expire.** A download
+  URL is a 300-second (`FILE_URL_EXPIRE_SECONDS`) S3-presigned GET; revoking the
+  link blocks the *next API request*, not a URL a viewer already holds. This is
+  the same bounded window `GET /files/{id}` has and cannot be shortened without
+  proxying bytes through the API (out of scope). Operators should treat
+  "revoked" as "no new URLs", and the audit trail as the record of when the
+  door was closed.
+- Anonymous responses set `Cache-Control: no-store`, `Referrer-Policy:
+  no-referrer` and `X-Content-Type-Options: nosniff` on **every** response under
+  `/s/` — including `404`, `403`, `422` and `429`. The headers live in an ASGI
+  middleware (`app/core/security_headers.py`), not in the handlers, because the
+  error responses are produced by exception handlers the route body never
+  reaches. A `404` is heuristically cacheable by RFC 9111, so `no-store` there
+  is a control, not decoration.
+- Anonymous visibility is stricter than the owner's views (Phase 8.5): a public
+  surface exposes files whose status is **not** `quarantined`, `pending_upload`
+  or `failed`. A pending upload has no verified bytes (its presigned URL would
+  404 at S3) and a failed file is permanently broken; quarantined is unsafe.
+  Authenticated surfaces (owner listings, `GET /files/{id}`, `/shared-with-me`)
+  keep the Phase 8 rule — only `quarantined` is hidden — so a grantee can still
+  poll an upload.
+- Creating a link on a **quarantined** file is `422 target_not_shareable`:
+  quarantine is terminal (the scan pipeline deleted the bytes), so the link
+  would be a permanently dead URL. Creating one on a **trashed** target is
+  allowed: restore revives its links (tested), so it is a reversible mistake.
 - Rate limit: `PUBLIC_LINK_RATELIMIT_PER_MINUTE` (default 60) per
   `token + IP`. Unknown tokens create one bucket per token/IP pair; buckets
   expire with the limiter TTL, so random-token floods are bounded in time, not

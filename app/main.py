@@ -18,6 +18,7 @@ from app.api.routers import auth, files, folders, health, public_links, sharing
 from app.core.config import Settings, get_settings
 from app.core.errors import install_error_handlers
 from app.core.logging import RequestIdMiddleware, configure_logging, get_logger
+from app.core.security_headers import PublicLinkHeadersMiddleware
 from app.db.session import engine
 from app.services.storage_service import StorageService
 
@@ -62,6 +63,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     app.add_middleware(RequestIdMiddleware)
+    # /s/ hardening applies to errors too (404/403/422/429) — see the module.
+    app.add_middleware(PublicLinkHeadersMiddleware)
 
     origins = settings.cors_origins
     if origins:

@@ -36,7 +36,14 @@ from app.core.errors import (
     NotFoundError,
 )
 from app.core.logging import get_logger
-from app.db.models import File, Folder, Permission, PermissionRole, ShareLink
+from app.db.models import (
+    File,
+    FileStatus,
+    Folder,
+    Permission,
+    PermissionRole,
+    ShareLink,
+)
 from app.repositories.files import FileRepository, decode_cursor
 from app.repositories.folders import FolderRepository
 from app.repositories.permissions import (
@@ -345,6 +352,16 @@ class SharingService:
         target = await self._require_target_owner(
             actor_id, folder_id=folder_id, file_id=file_id
         )
+        # Q2 decision (Phase 8.5): a quarantined file can never become
+        # servable again (the scan pipeline deleted its bytes; quarantine is
+        # terminal), so minting a link would create a permanently dead URL.
+        # A TRASHED target is still allowed: restore revives its links
+        # (tested semantics), so it is a reversible mistake, not a dead end.
+        if isinstance(target, File) and target.status is FileStatus.QUARANTINED:
+            raise DomainValidationError(
+                "A quarantined file cannot be shared publicly.",
+                code="target_not_shareable",
+            )
         if expires_at is not None:
             # Accept naive timestamps as UTC so a client without timezone
             # info cannot silently create an already-expired (or immortal)

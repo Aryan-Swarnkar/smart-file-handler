@@ -40,6 +40,7 @@ from app.repositories.folders import (
     decode_folder_cursor,
 )
 from app.repositories.outbox import OutboxRepository
+from app.repositories.trash import TrashRepository
 from app.services.access_service import AccessRole, AccessService, role_meets
 from app.services.audit_service import AuditService
 
@@ -55,6 +56,7 @@ class FolderService:
         self._access = AccessService(session)
         self._audit = AuditService(session)
         self._outbox = OutboxRepository(session)
+        self._trash = TrashRepository(session)
 
     # --- internal gates ---------------------------------------------------------
 
@@ -285,6 +287,7 @@ class FolderService:
         """Soft-delete the top-level item only (deleted_at on THIS row).
         Descendants keep deleted_at NULL — the trashed-ancestor rule in
         AccessService is what hides them. Idempotent; root is not trashable."""
+        await self._trash.lock_trash_item(folder_id)
         folder = await self._folders.get_fresh(folder_id)
         if folder is None:
             raise NotFoundError("Folder not found.")
@@ -315,6 +318,7 @@ class FolderService:
     async def restore(self, actor_id: uuid.UUID, folder_id: uuid.UUID) -> None:
         """Clear deleted_at. Idempotent; refuses while an ancestor is still
         trashed — restore top-down or the folder comes back invisible."""
+        await self._trash.lock_trash_item(folder_id)
         folder = await self._folders.get_fresh(folder_id)
         if folder is None:
             raise NotFoundError("Folder not found.")

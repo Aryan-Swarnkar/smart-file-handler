@@ -219,6 +219,24 @@ class TrashRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    # --- trash-state serialization --------------------------------------------
+
+    async def lock_trash_item(self, item_id: uuid.UUID) -> None:
+        """Serialize trash-state changes for ONE item until the transaction ends.
+
+        Every trash/restore/purge path reads before it writes (the audit
+        dedupe and the `has_unpublished_event` check); two overlapping
+        requests for the same item would each write an audit row (or a purge
+        event) for one user action. The advisory lock (same 64-bit derivation
+        as the folder-move lock, so a collision only serializes two unrelated
+        requests) makes every later request observe the winner's committed
+        state and turn into its documented no-op.
+        """
+        await self._session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": int.from_bytes(item_id.bytes[:8], "big", signed=True)},
+        )
+
     # --- listing --------------------------------------------------------------
 
     async def list_page(

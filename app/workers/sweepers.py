@@ -171,6 +171,10 @@ async def _enqueue_expired_trash(factory: async_sessionmaker[AsyncSession]) -> i
     enqueued = 0
     for item_type, item_id, owner_id in candidates:
         async with factory() as session:
+            trash = TrashRepository(session)
+            # Same per-item lock the API takes: the sweeper must not insert a
+            # second event while a user's purge request is committing.
+            await trash.lock_trash_item(item_id)
             outbox = OutboxRepository(session)
             event_type = f"{item_type}.purge"
             if await outbox.has_unpublished_event(

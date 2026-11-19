@@ -55,6 +55,7 @@ from app.repositories.folders import FolderRepository
 from app.repositories.idempotency import IdempotencyRepository, request_hash
 from app.repositories.outbox import OutboxRepository
 from app.repositories.quota import QuotaRepository
+from app.repositories.trash import TrashRepository
 from app.schemas.files import FileInitOut
 from app.services.access_service import AccessRole, AccessService, role_meets
 from app.services.audit_service import AuditService
@@ -101,6 +102,7 @@ class FileService:
         self._access = AccessService(session)
         self._audit = AuditService(session)
         self._storage = storage
+        self._trash = TrashRepository(session)
 
     # --- init -----------------------------------------------------------------
 
@@ -489,6 +491,7 @@ class FileService:
         owner-only. A file inside a trashed folder is already hidden by its
         ancestor and cannot be a top-level trash entry, so trashing it is a
         422 until the folder is restored."""
+        await self._trash.lock_trash_item(file_id)
         file = await self._files.get_fresh(file_id)
         if file is None:
             raise NotFoundError("File not found.")
@@ -524,6 +527,7 @@ class FileService:
         """Clear deleted_at. Idempotent; refuses while the file's folder (or
         any ancestor) is still trashed — restore top-down or the file comes
         back invisible."""
+        await self._trash.lock_trash_item(file_id)
         file = await self._files.get_fresh(file_id)
         if file is None:
             raise NotFoundError("File not found.")

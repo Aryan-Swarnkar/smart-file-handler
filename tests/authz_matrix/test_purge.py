@@ -15,6 +15,7 @@ verify the invariants the spec calls out:
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -35,6 +36,7 @@ from app.db.models import (
     Outbox,
     User,
 )
+from app.repositories.outbox import OutboxRepository
 from app.workers.sweepers import _enqueue_expired_trash
 from app.workers.tasks import _purge_file, _purge_folder
 from tests.authz_matrix.conftest import (
@@ -83,6 +85,46 @@ async def _events_for(
         .scalars()
         .all()
     )
+
+
+async def test_parallel_purge_requests_write_one_event_and_one_audit(
+    client: AsyncClient,
+    db: AsyncSession,
+    tree: Tree,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The API's idempotency check is read-then-insert: without serialization
+    two overlapping DELETE /trash requests both see "no unpublished event" and
+    each writes an event + `*.purged` audit row for ONE user action. A slow
+    read makes the window deterministic."""
+    owner = headers_for(tree.owner)
+    file = await seed_file(db, tree.owner.id, tree.target.id, "parallel.bin")
+    file.deleted_at = datetime.now(UTC)
+    await commit(db)
+
+    original = OutboxRepository.has_unpublished_event
+
+    async def slow_check(self: Any, **kwargs: Any) -> bool:
+        await asyncio.sleep(0.05)
+        return await original(self, **kwargs)
+
+    monkeypatch.setattr(OutboxRepository, "has_unpublished_event", slow_check)
+
+    responses = await asyncio.gather(
+        *(client.delete(f"/trash/file/{file.id}", headers=owner) for _ in range(6))
+    )
+
+    assert [r.status_code for r in responses] == [202] * 6
+    assert len(await _events_for(db, "file.purge", "file_id", file.id)) == 1
+    audit = (
+        await db.execute(
+            select(AuditLog).where(
+                AuditLog.actor_id == tree.owner.id,
+                AuditLog.action == "file.purged",
+            )
+        )
+    ).scalars().all()
+    assert [a.details["file_id"] for a in audit] == [str(file.id)]
 
 
 async def test_purge_file_releases_quota_and_emits_storage_delete(

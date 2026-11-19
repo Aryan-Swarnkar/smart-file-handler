@@ -172,9 +172,14 @@ recording:
   purged, the rest of the subtree survives).
 
 Repeated purge requests are deduped while an unpublished event exists: pressing
-delete twice queues one job, not two. The item is only purgeable while it is a
-**top-level** trash entry owned by the caller; anything else (a live item, another
-user's item, a ghost id, a nested item) is the same `404`.
+delete twice queues one job, not two. That check is read-then-insert, so
+concurrent requests for the same item are serialized with a per-item
+`pg_advisory_xact_lock` (the retention sweeper takes the same lock): without it,
+eight parallel `DELETE /trash/...` calls each saw "no event yet" and wrote eight
+events plus eight `*.purged` audit rows for one user action. The item is only
+purgeable while it is a **top-level** trash entry owned by the caller; anything
+else (a live item, another user's item, a ghost id, a nested item) is the same
+`404`.
 
 **Audit trail.** Rows are written in the *same transaction* as the state change they
 describe, so a rolled-back action can never leave an audit row (and a committed one

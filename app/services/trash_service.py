@@ -71,6 +71,10 @@ class TrashService:
         404 — a stranger must not learn the item exists, and a nested item
         (inside a trashed ancestor) cannot be purged on its own.
         """
+        # Serialize concurrent requests for the SAME item before the
+        # read-then-insert idempotency check (two parallel DELETEs would
+        # otherwise each write an event + audit row for one user action).
+        await self._trash.lock_trash_item(item_id)
         if item_type == "folder":
             allowed = await self._trash.is_top_level_trashed_folder(
                 item_id, actor_id

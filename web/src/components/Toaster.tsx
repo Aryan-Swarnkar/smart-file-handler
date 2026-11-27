@@ -18,6 +18,7 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, isApiError } from "../api/client";
 import type { ApiErrorBody } from "../types";
+import { Icon } from "./Icon";
 
 export interface Toast {
   id: number;
@@ -48,16 +49,17 @@ function push(kind: Toast["kind"], title: string, detail?: string, countdown?: n
 
 export function toastError(err: unknown): void {
   if (isApiError(err)) {
+    const code = `${err.code}${err.status ? ` · HTTP ${err.status}` : ""}`;
     push(
       "error",
-      `${err.code} (HTTP ${err.status || "?"})`,
-      err.requestId ? `${err.message} — request_id: ${err.requestId}` : err.message,
+      err.message || "Request failed",
+      err.requestId ? `${code} — request_id: ${err.requestId}` : code,
       err.status === 429 ? countdownFrom(err) : undefined,
     );
   } else if (err instanceof Error) {
-    push("error", "error", err.message);
+    push("error", "Something went wrong", err.message);
   } else {
-    push("error", "error", String(err));
+    push("error", "Something went wrong", String(err));
   }
 }
 
@@ -183,17 +185,23 @@ const ToastRow = memo(function ToastRow({
 
   return (
     <div className={`toast ${toast.kind}`} role="alert">
-      <div className="toast-title">
-        {toast.kind === "error" ? "⛔ " : "ℹ️ "}
-        {toast.title}
-        {(toast.count ?? 1) > 1 && <span className="toast-count">×{toast.count}</span>}
-        {remaining !== undefined && remaining > 0 && (
-          <span className="toast-countdown">retry in {remaining}s</span>
-        )}
+      <div className="toast-body">
+        <div className="toast-title">
+          <span>{toast.title}</span>
+          {(toast.count ?? 1) > 1 && <span className="toast-count">×{toast.count}</span>}
+          {remaining !== undefined && remaining > 0 && (
+            <span className="toast-countdown">Retry in {remaining}s</span>
+          )}
+        </div>
+        {toast.detail && <div className="toast-detail">{toast.detail}</div>}
       </div>
-      {toast.detail && <div className="toast-detail">{toast.detail}</div>}
-      <button className="toast-close" onClick={() => onDismiss(toast.id)} aria-label="dismiss">
-        ×
+      <button
+        className="toast-close"
+        onClick={() => onDismiss(toast.id)}
+        aria-label="Dismiss"
+        title="Dismiss"
+      >
+        <Icon name="x" size={13} />
       </button>
     </div>
   );

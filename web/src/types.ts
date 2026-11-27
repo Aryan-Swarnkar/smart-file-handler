@@ -2,8 +2,20 @@
  * unified error envelope (app/core/errors.py). Keep in sync manually — a
  * generated client would be overkill for this testing UI. */
 
-export type FileKind = "image" | "pdf" | "document" | "text" | "other";
-export type FileStatus = "uploaded" | "processing" | "done" | "failed";
+/** v3 sniff allowlist: only these three kinds exist (see FileKindLiteral in
+ * app/schemas/files.py). */
+export type FileKind = "image" | "pdf" | "other";
+
+/** Mirrors FileStatusLiteral. `pending_upload` and `quarantined` are real
+ * listing values: an in-flight init row appears before /complete, and an
+ * infected file stays listed (with its metadata) after quarantine. */
+export type FileStatus =
+  | "pending_upload"
+  | "uploaded"
+  | "processing"
+  | "done"
+  | "failed"
+  | "quarantined";
 
 /** GET /auth/me, POST /auth/register */
 export interface UserOut {
@@ -30,6 +42,9 @@ export interface FileOut {
   status: FileStatus;
   kind: FileKind | null;
   doc_topic: string | null;
+  /** Worker-written terminal reason ("format: unreadable pdf", "integrity:
+   * sha256 mismatch", …). NULL while the file is alive. */
+  error: string | null;
   created_at: string;
 }
 

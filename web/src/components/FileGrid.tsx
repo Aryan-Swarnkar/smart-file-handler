@@ -13,35 +13,40 @@
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { deleteFile, getFileUrl, listFiles, renameFile } from "../api/files";
+import { deleteFile, getFile, getFileUrl, listFiles, renameFile } from "../api/files";
 import { ApiError } from "../api/client";
-import type { FileKind, FileOut } from "../types";
+import type { FileKind, FileOut, FileStatus } from "../types";
 import { fmtBytes, fmtDate } from "../types";
+import { Icon, type IconName } from "./Icon";
 import { toastError } from "./Toaster";
 
-const KIND_ICON: Record<string, string> = {
-  image: "🖼️",
-  pdf: "📕",
-  document: "📄",
-  text: "📝",
-  other: "📦",
+const KIND_GLYPH: Record<FileKind, IconName> = {
+  image: "image",
+  pdf: "pdf",
+  other: "other",
 };
 
 /** Folder sections, in display order. `null` kind (init rows that never
  * completed — transient, swept server-side) groups under "other". */
-const FOLDERS: { key: FileKind; label: string; icon: string }[] = [
-  { key: "image", label: "Images", icon: "🖼️" },
-  { key: "pdf", label: "PDFs", icon: "📕" },
-  { key: "document", label: "Documents", icon: "📄" },
-  { key: "text", label: "Text files", icon: "📝" },
-  { key: "other", label: "Other", icon: "📦" },
+const FOLDERS: { key: FileKind; label: string }[] = [
+  { key: "image", label: "Images" },
+  { key: "pdf", label: "PDFs" },
+  { key: "other", label: "Other" },
 ];
 
-const STATUS_CLASS: Record<string, string> = {
-  uploaded: "chip uploaded",
-  processing: "chip processing",
-  done: "chip done",
-  failed: "chip failed",
+/** Only these three exist before the pipeline settles; they are worth
+ * polling, and they have no presigned url yet. */
+const TRANSIENT: ReadonlySet<FileStatus> = new Set(["pending_upload", "uploaded", "processing"]);
+/** Cadence for the per-file status poll while the pipeline is working. */
+const POLL_MS = 3000;
+
+const STATUS_STAMP: Record<FileStatus, { label: string; className: string }> = {
+  pending_upload: { label: "pending", className: "stamp stored" },
+  uploaded: { label: "stored", className: "stamp stored" },
+  processing: { label: "processing", className: "stamp processing" },
+  done: { label: "ready", className: "stamp verified" },
+  failed: { label: "failed", className: "stamp failed" },
+  quarantined: { label: "quarantined", className: "stamp quarantined" },
 };
 
 const PAGE = 20;
@@ -65,7 +70,6 @@ interface Props {
 interface FolderGroup {
   key: FileKind;
   label: string;
-  icon: string;
   files: FileOut[];
 }
 
@@ -114,6 +118,34 @@ export function FileGrid({ refreshSignal }: Props): React.JSX.Element {
     return () => window.clearTimeout(handle);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filters, refreshSignal]);
+
+  // Pipeline states settle within seconds (scan → labels → done). Instead of
+  // refetching the whole page (which would throw away "Load more" progress),
+  // poll ONLY the rows that are still moving and patch them in place.
+  const transientIds = items
+    .filter((f) => TRANSIENT.has(f.status))
+    .map((f) => f.id)
+    .join(",");
+  useEffect(() => {
+    if (!transientIds) return;
+    const ids = transientIds.split(",");
+    let alive = true;
+    const tick = async (): Promise<void> => {
+      const fresh = await Promise.all(
+        ids.map((id) => getFile(id).catch(() => null)),
+      );
+      if (!alive) return;
+      const byId = new Map<string, FileOut>();
+      for (const f of fresh) if (f) byId.set(f.id, f);
+      if (byId.size === 0) return;
+      setItems((prev) => prev.map((f) => byId.get(f.id) ?? f));
+    };
+    const timer = window.setInterval(() => void tick(), POLL_MS);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [transientIds]);
 
   function changeFilter(key: keyof Filters, value: string): void {
     setFilters((f) => ({ ...f, [key]: value }));
@@ -186,8 +218,10 @@ export function FileGrid({ refreshSignal }: Props): React.JSX.Element {
   }
 
   async function remove(file: FileOut): Promise<void> {
-    if (!window.confirm(`Hard-delete "${file.original_name}"? Row + stored object both go away.`))
-      return;
+    const ok = window.confirm(
+      `Delete "${file.original_name}" permanently? The file and its stored object are removed.`,
+    );
+    if (!ok) return;
     try {
       await deleteFile(file.id);
       setItems((prev) => prev.filter((f) => f.id !== file.id));
@@ -210,38 +244,66 @@ export function FileGrid({ refreshSignal }: Props): React.JSX.Element {
     })).filter((g) => g.files.length > 0);
   }, [items]);
 
+  const hasFilters = Boolean(filters.kind || filters.status || filters.topic);
+
   return (
-    <section className="grid-section">
-      <div className="grid-head">
-        <h2>Files</h2>
-        <div className="grid-filters">
-          <select value={filters.kind} onChange={(e) => changeFilter("kind", e.target.value)}>
-            <option value="">kind: all</option>
-            <option value="image">image</option>
-            <option value="pdf">pdf</option>
-            <option value="document">document</option>
-            <option value="text">text</option>
-            <option value="other">other</option>
-          </select>
-          <select value={filters.status} onChange={(e) => changeFilter("status", e.target.value)}>
-            <option value="">status: all</option>
-            <option value="uploaded">uploaded</option>
-            <option value="processing">processing</option>
-            <option value="done">done</option>
-            <option value="failed">failed</option>
-          </select>
-          <select value={filters.topic} onChange={(e) => changeFilter("topic", e.target.value)}>
-            <option value="">topic: all</option>
-            <option value="other">other</option>
-          </select>
-          <button className="btn ghost" onClick={() => void fetchPage("reset")}>
+    <section className="catalog">
+      <div className="catalog-head">
+        <h2 className="catalog-title">Files</h2>
+        <div className="catalog-tools">
+          <label className="select">
+            <span className="sr-only">Kind</span>
+            <select
+              value={filters.kind}
+              onChange={(e) => changeFilter("kind", e.target.value)}
+            >
+              <option value="">All kinds</option>
+              <option value="image">Images</option>
+              <option value="pdf">PDFs</option>
+              <option value="document">Documents</option>
+              <option value="text">Text</option>
+              <option value="other">Other</option>
+            </select>
+            <Icon name="chevron" size={11} className="select-chevron" />
+          </label>
+          <label className="select">
+            <span className="sr-only">Status</span>
+            <select
+              value={filters.status}
+              onChange={(e) => changeFilter("status", e.target.value)}
+            >
+              <option value="">All statuses</option>
+              <option value="uploaded">Stored</option>
+              <option value="processing">Processing</option>
+              <option value="done">Ready</option>
+              <option value="failed">Failed</option>
+            </select>
+            <Icon name="chevron" size={11} className="select-chevron" />
+          </label>
+          <label className="select">
+            <span className="sr-only">Topic</span>
+            <select
+              value={filters.topic}
+              onChange={(e) => changeFilter("topic", e.target.value)}
+            >
+              <option value="">All topics</option>
+              <option value="other">Other</option>
+            </select>
+            <Icon name="chevron" size={11} className="select-chevron" />
+          </label>
+          <button className="tool-button" onClick={() => void fetchPage("reset")}>
+            <Icon name="refresh" size={13} />
             Refresh
           </button>
         </div>
       </div>
 
       {items.length === 0 && !loading ? (
-        <div className="grid-empty">No files match. Drop something above.</div>
+        <div className="grid-empty">
+          {hasFilters
+            ? "No files match these filters."
+            : "No files yet. Drop something into the tray."}
+        </div>
       ) : (
         groups.map((g) => {
           const open = collapsed[g.key] !== false;
@@ -251,12 +313,15 @@ export function FileGrid({ refreshSignal }: Props): React.JSX.Element {
                 className="folder-head"
                 onClick={() => toggleFolder(g.key)}
                 aria-expanded={open}
-                title={open ? "Click to collapse" : "Click to expand"}
+                title={open ? "Collapse" : "Expand"}
               >
-                <span className="folder-icon">{g.icon}</span>
+                <Icon
+                  name="chevron"
+                  size={12}
+                  className={`folder-chevron${open ? "" : " closed"}`}
+                />
                 <span className="folder-label">{g.label}</span>
                 <span className="folder-count">{g.files.length}</span>
-                <span className={`folder-chevron${open ? "" : " closed"}`}>▾</span>
               </button>
               {open && (
                 <div className="cards">
@@ -286,7 +351,7 @@ export function FileGrid({ refreshSignal }: Props): React.JSX.Element {
         })
       )}
 
-      {loading && <div className="grid-empty">loading…</div>}
+      {loading && <div className="grid-empty">Loading…</div>}
       {cursor && !loading && (
         <div className="load-more">
           <button className="btn" onClick={() => void fetchPage("more")}>
@@ -314,13 +379,17 @@ const Card = memo(function Card({
   const [renaming, setRenaming] = useState(false);
   const [name, setName] = useState(file.original_name);
 
+  const stamp = STATUS_STAMP[file.status];
+  const glyph = KIND_GLYPH[file.kind ?? "other"];
+  // pending_upload has no object yet; quarantined lost its object. Both 404 on
+  // /files/{id}/url, so those actions must not be offered at all.
+  const hasBytes = file.status !== "pending_upload" && file.status !== "quarantined";
+
   return (
-    <div className="card">
+    <article className="card">
       <div className="card-top">
-        <span className="card-kind" title={file.mime_type}>
-          {file.kind ? (KIND_ICON[file.kind] ?? "📦") : "❔"}
-        </span>
-        <span className={STATUS_CLASS[file.status] ?? "chip"}>{file.status}</span>
+        <Icon name={glyph} size={20} className="card-glyph" />
+        <span className={stamp.className}>{stamp.label}</span>
       </div>
 
       {renaming ? (
@@ -342,12 +411,14 @@ const Card = memo(function Card({
           <button
             type="button"
             className="btn small ghost"
+            aria-label="Cancel rename"
+            title="Cancel rename"
             onClick={() => {
               setName(file.original_name);
               setRenaming(false);
             }}
           >
-            ×
+            <Icon name="x" size={12} />
           </button>
         </form>
       ) : (
@@ -363,21 +434,34 @@ const Card = memo(function Card({
       <div className="card-meta">
         <span>{fmtBytes(file.size_bytes)}</span>
         <span>{fmtDate(file.created_at)}</span>
-        {file.sha256 && (
-          <span className="mono" title={file.sha256}>
-            #{file.sha256.slice(0, 8)}
-          </span>
-        )}
-        {file.doc_topic && <span className="chip topic">{file.doc_topic}</span>}
       </div>
+      {file.sha256 && (
+        <div className="card-index" title={file.sha256}>
+          no. {file.sha256.slice(0, 4)} {file.sha256.slice(4, 8)}
+        </div>
+      )}
+      {file.doc_topic && (
+        <div className="card-topic">
+          <span className="topic-key">topic</span>
+          {file.doc_topic}
+        </div>
+      )}
+      {file.error && <p className="card-note error">{file.error}</p>}
+      {file.status === "quarantined" && !file.error && (
+        <p className="card-note">Failed the malware scan. The stored object was removed.</p>
+      )}
 
       <div className="card-actions">
-        <button className="btn small" onClick={onView}>
-          View
-        </button>
-        <button className="btn small" onClick={onDownload}>
-          Download
-        </button>
+        {hasBytes && (
+          <>
+            <button className="btn small" onClick={onView}>
+              View
+            </button>
+            <button className="btn small" onClick={onDownload}>
+              Download
+            </button>
+          </>
+        )}
         <button className="btn small" onClick={() => setRenaming(true)}>
           Rename
         </button>
@@ -385,6 +469,6 @@ const Card = memo(function Card({
           Delete
         </button>
       </div>
-    </div>
+    </article>
   );
 });

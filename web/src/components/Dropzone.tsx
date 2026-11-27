@@ -1,10 +1,11 @@
-/** Dropzone: drag & drop files OR folders, plus picker buttons.
+/** Intake tray: drag & drop files OR folders, plus picker buttons.
  *
  * Folder traversal detail: webkitGetAsEntry() must be called SYNCHRONOUSLY
  * inside the drop handler (the DataTransferItemList is neutered after the
  * event microtask), so entries are collected first, then walked async. */
 
 import { useRef, useState } from "react";
+import { Icon } from "./Icon";
 
 interface Props {
   onFiles: (files: File[]) => void;
@@ -71,7 +72,7 @@ export function Dropzone({ onFiles }: Props): React.JSX.Element {
 
   return (
     <div
-      className={`dropzone ${dragging ? "active" : ""}`}
+      className={`tray ${dragging ? "is-active" : ""}`}
       onDragOver={(e) => {
         e.preventDefault();
         setDragging(true);
@@ -79,14 +80,24 @@ export function Dropzone({ onFiles }: Props): React.JSX.Element {
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
     >
-      <div className="dz-icon">⬆️</div>
-      <div className="dz-title">Drop files or folders here</div>
-      <div className="dz-sub">presigned PUT straight to SeaweedFS — bytes never touch the API</div>
-      <div className="dz-buttons">
-        <button className="btn" onClick={() => fileInput.current?.click()}>
+      <div className="tray-head">
+        <Icon name="upload" size={22} className="tray-icon" />
+        <div>
+          <p className="tray-title">Drop files or folders</p>
+          <p className="tray-sub">
+            Files go straight to object storage. The API never sees the bytes.
+          </p>
+        </div>
+      </div>
+      <div className="tray-actions">
+        <button type="button" className="btn" onClick={() => fileInput.current?.click()}>
           Choose files
         </button>
-        <button className="btn" onClick={() => dirInput.current?.click()}>
+        <button
+          type="button"
+          className="btn ghost"
+          onClick={() => dirInput.current?.click()}
+        >
           Choose folder
         </button>
       </div>

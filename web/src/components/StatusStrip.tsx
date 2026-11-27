@@ -1,5 +1,6 @@
 /** Live dependency health: polls the PUBLIC /readyz every 15s and renders one
- * dot per check (redis/db/s3). Zero auth — it's the ops surface of the API. */
+ * lamp per check (redis/db/s3) plus the stamped overall state. Zero auth — it
+ * is the ops surface of the API. */
 
 import { useEffect, useState } from "react";
 import type { ReadyBody } from "../types";
@@ -35,27 +36,48 @@ export function StatusStrip(): React.JSX.Element {
 
   const allUp =
     body?.status === "ready" && CHECKS.every((c) => body.checks[c] === "up");
+  const label = unreachable
+    ? "unreachable"
+    : body
+      ? allUp
+        ? "all up"
+        : "degraded"
+      : "checking";
+  const stampClass = unreachable
+    ? "stamp bad"
+    : body && !allUp
+      ? "stamp warn"
+      : allUp
+        ? "stamp verified"
+        : "stamp stored";
 
   return (
-    <div className={`status-strip ${unreachable || (body && !allUp) ? "bad" : "ok"}`}>
-      <span className="strip-label">stack</span>
-      {unreachable ? (
-        <span className="dot bad" title="API unreachable" />
-      ) : (
-        CHECKS.map((c) => {
-          const state = body?.checks[c] ?? "…";
-          return (
-            <span
-              key={c}
-              className={`dot ${state === "up" ? "ok" : state === "down" ? "bad" : "unknown"}`}
-              title={`${c}: ${state}`}
-            />
-          );
-        })
-      )}
-      <span className="strip-text">
-        {unreachable ? "API unreachable" : body ? (allUp ? "all up" : "degraded") : "checking…"}
+    <div className="stack" role="status" aria-live="polite">
+      <span className="lamps">
+        {unreachable ? (
+          <span className="lamp" aria-label="API unreachable">
+            <span className="dot bad" />
+          </span>
+        ) : (
+          CHECKS.map((c) => {
+            const state = body?.checks[c] ?? "…";
+            return (
+              <span
+                key={c}
+                className="lamp"
+                aria-label={`${c}: ${state}`}
+                title={`${c}: ${state}`}
+              >
+                <span
+                  className={`dot ${state === "up" ? "ok" : state === "down" ? "bad" : "unknown"}`}
+                />
+                <span className="lamp-label">{c}</span>
+              </span>
+            );
+          })
+        )}
       </span>
+      <span className={stampClass}>{label}</span>
     </div>
   );
 }

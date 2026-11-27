@@ -57,6 +57,12 @@ export async function getFileUrl(fileId: string, download: boolean): Promise<Fil
   );
 }
 
+export async function getFile(fileId: string): Promise<FileOut> {
+  // GET /files/{id} also carries the presigned url; FileOut's extra-key
+  // tolerance means the detail shape satisfies this signature.
+  return api<FileOut>(`/files/${fileId}`);
+}
+
 export async function renameFile(fileId: string, originalName: string): Promise<FileOut> {
   return api<FileOut>(`/files/${fileId}`, {
     method: "PATCH",

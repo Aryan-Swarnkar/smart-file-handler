@@ -27,6 +27,7 @@ import { ApiError, isApiError } from "../api/client";
 import { putToPresigned } from "../api/upload";
 import type { FileCompleteOut } from "../types";
 import { fmtBytes } from "../types";
+import { Icon } from "./Icon";
 import { toastError } from "./Toaster";
 
 /** Mirrors MAX_UPLOAD_MB default. The server re-verifies and its 422
@@ -55,16 +56,6 @@ export interface QueueItem {
   error?: ApiError;
   result?: FileCompleteOut;
 }
-
-const STATUS_ICON: Record<QueueStatus, string> = {
-  waiting: "⏳",
-  uploading: "📤",
-  finalizing: "🧮",
-  done: "✅",
-  dedup: "♻️",
-  canceled: "🚫",
-  failed: "⛔",
-};
 
 /** Hook: owns the queue (state in a ref-mirror so async continuations always
  * see the latest list). App wires Dropzone.onFiles → addFiles and renders
@@ -226,7 +217,18 @@ export function useUploadQueue(onUploaded: () => void) {
     setItems(itemsRef.current);
   }, []);
 
-  return { items, addFiles, cancel, retryFailed, clearFinished };
+  /** Account switch: the queue belongs to the session that created it. Abort
+   * anything in flight (its token is about to be invalid) and drop every row,
+   * so the next account never sees the previous one's filenames. */
+  const reset = useCallback((): void => {
+    for (const controller of controllers.current.values()) controller.abort();
+    controllers.current.clear();
+    activeRef.current = 0;
+    itemsRef.current = [];
+    setItems([]);
+  }, []);
+
+  return { items, addFiles, cancel, retryFailed, clearFinished, reset };
 }
 
 export type UploadQueueApi = ReturnType<typeof useUploadQueue>;
@@ -241,18 +243,20 @@ const QueueRow = memo(function QueueRow({
   const busy = item.status === "uploading" || item.status === "finalizing";
   return (
     <li className={`queue-item ${item.status}`}>
-      <span className="qi-icon" title={item.status}>
-        {STATUS_ICON[item.status]}
-      </span>
       <div className="qi-body">
-        <div className="qi-name" title={item.file.name}>
-          {item.file.name}
+        <div className="qi-line">
+          <span className="qi-name" title={item.file.name}>
+            {item.file.name}
+          </span>
+          {item.status === "failed" && (
+            <Icon name="alert" size={12} className="qi-alert" />
+          )}
         </div>
         <div className="qi-meta">
           {fmtBytes(item.file.size)}
-          {item.status === "uploading" && ` — ${Math.round(item.progress * 100)}%`}
-          {item.status === "finalizing" && " — hashing + sniffing…"}
-          {item.error && ` — ${item.error.code}: ${item.error.message}`}
+          {item.status === "uploading" && ` · ${Math.round(item.progress * 100)}%`}
+          {item.status === "finalizing" && " · hashing and sniffing"}
+          {item.error && ` · ${item.error.message}`}
         </div>
         {/* ALWAYS rendered — idle rows keep the height so transitions don't
             shift the page. Visibility is what changes, never existence. */}
@@ -260,7 +264,9 @@ const QueueRow = memo(function QueueRow({
           <div
             className={item.status === "finalizing" ? "indeterminate" : "fill"}
             style={
-              item.status === "uploading" ? { width: `${item.progress * 100}%` } : undefined
+              item.status === "uploading"
+                ? { transform: `scaleX(${item.progress})` }
+                : undefined
             }
           />
         </div>
@@ -300,11 +306,20 @@ export function UploadQueueView({ queue }: { queue: UploadQueueApi }): React.JSX
   const canceledCount = finished.filter((i) => i.status === "canceled").length;
   const idle = pending.length === 0 && failed.length === 0 && finished.length === 0;
 
+  const summary: string[] = [];
+  if (doneCount > 0) {
+    summary.push(`${doneCount} file${doneCount === 1 ? "" : "s"} uploaded`);
+  }
+  if (dedupCount > 0) {
+    summary.push(`${dedupCount} duplicate${dedupCount === 1 ? "" : "s"}`);
+  }
+  if (canceledCount > 0) summary.push(`${canceledCount} canceled`);
+
   if (idle) {
     slotFloorRef.current = 0; // reset the reservation when the queue empties
     return (
       <section className="queue">
-        <div className="queue-empty">No uploads in flight.</div>
+        <div className="queue-empty">Nothing uploading.</div>
       </section>
     );
   }
@@ -326,7 +341,6 @@ export function UploadQueueView({ queue }: { queue: UploadQueueApi }): React.JSX
             <QueueRow key={item.key} item={item} onCancel={cancel} />
           ) : (
             <li className="queue-item slot-idle" key={`idle-${i}`} aria-hidden="true">
-              <span className="qi-icon">·</span>
               <div className="qi-body">
                 <div className="qi-name">&nbsp;</div>
                 <div className="qi-meta">&nbsp;</div>
@@ -340,7 +354,7 @@ export function UploadQueueView({ queue }: { queue: UploadQueueApi }): React.JSX
           shift the grid when the pending count crosses the slot count. */}
       <div className={`queue-more${pending.length <= wanted ? " idle" : ""}`}>
         {pending.length > wanted
-          ? `…and ${pending.length - wanted} more in the queue (${pending.length} pending)`
+          ? `…and ${pending.length - wanted} more waiting`
           : "queue drained"}
       </div>
 
@@ -348,12 +362,7 @@ export function UploadQueueView({ queue }: { queue: UploadQueueApi }): React.JSX
           the height never does. Completed rows collapse into these counts
           (per-file results stay visible in the grid / failed section). */}
       <div className="queue-counts">
-        <span>
-          {doneCount > 0 && `✅ ${doneCount} done`}
-          {dedupCount > 0 && ` · ♻️ ${dedupCount} dup`}
-          {canceledCount > 0 && ` · 🚫 ${canceledCount} canceled`}
-          {finished.length === 0 && "nothing finished yet"}
-        </span>
+        <span>{summary.length > 0 ? summary.join(" · ") : "Nothing finished yet"}</span>
         {finished.length > 0 && (
           <button className="btn small ghost" onClick={clearFinished}>
             Clear finished ({finished.length})
@@ -365,7 +374,7 @@ export function UploadQueueView({ queue }: { queue: UploadQueueApi }): React.JSX
           non-idle; when there are no failures it idles invisibly (height
           reserved) instead of popping in and pushing the grid down. */}
       <div className={`queue-group-label${failed.length === 0 ? " idle" : ""}`}>
-        failed ({failed.length})
+        Failed · {failed.length}
       </div>
       {failed.length > 0 && (
         <ul>

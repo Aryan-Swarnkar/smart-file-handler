@@ -16,6 +16,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.tracing import outbox_traceparent
 from app.db.models import Outbox
 
 
@@ -37,11 +38,43 @@ class OutboxRepository:
         self, *, event_type: str, payload: dict[str, Any]
     ) -> Outbox:
         """Flush (no commit) — the caller's transaction makes the state
-        change and its announcement atomic."""
-        row = Outbox(event_type=event_type, payload=payload)
+        change and its announcement atomic.
+
+        The current trace context rides in the payload (Phase 11): the relay
+        extracts it and publishes the task as a child of the same trace, so
+        one upload is one trace across API -> outbox -> relay -> worker.
+        Nothing is added when tracing is disabled.
+        """
+        traced = dict(payload)
+        traceparent = outbox_traceparent()
+        if traceparent is not None:
+            traced.setdefault("traceparent", traceparent)
+        row = Outbox(event_type=event_type, payload=traced)
         self._session.add(row)
         await self._session.flush()
         return row
+
+    async def unpublished_stats(self) -> tuple[int, float]:
+        """(count, age_seconds) of unpublished rows, in ONE statement.
+
+        The relay samples this for ``sfh_outbox_*``; age is 0 when the queue
+        is empty. Keeping it here (repositories own SQL) means the metric
+        definition is one indexed aggregate on the partial index.
+        """
+        row = (
+            await self._session.execute(
+                select(
+                    func.count(Outbox.id),
+                    func.coalesce(
+                        func.extract(
+                            "epoch", func.now() - func.min(Outbox.created_at)
+                        ),
+                        0.0,
+                    ),
+                ).where(Outbox.published_at.is_(None))
+            )
+        ).one()
+        return int(row[0] or 0), float(row[1] or 0.0)
 
     async def claim_unpublished(self, *, limit: int) -> list[OutboxClaim]:
         """Claim up to `limit` unpublished rows for THIS relay instance:

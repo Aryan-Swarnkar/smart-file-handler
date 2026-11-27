@@ -20,7 +20,7 @@ async def test_root_index(client: AsyncClient) -> None:
     assert resp.status_code == 200
     body = resp.json()
     assert body["service"] == "smart-file-handler"
-    assert body["docs"] == "/docs"
+    assert body["status"] == "ok"
 
 
 async def test_openapi_available(client: AsyncClient) -> None:
@@ -33,7 +33,7 @@ async def test_unknown_route_returns_envelope(client: AsyncClient) -> None:
     resp = await client.get("/definitely/not/here")
     assert resp.status_code == 404
     body = resp.json()
-    assert body["error"]["code"] == "http_error"
+    assert body["error"]["code"] == "not_found"
     assert body["request_id"] == resp.headers["x-request-id"]
 
 

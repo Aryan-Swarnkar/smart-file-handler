@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Annotated
 
 from fastapi import Depends, Request
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.errors import RateLimitedError, UnauthorizedError
+from app.core.metrics import RATE_LIMITED
 from app.core.ratelimit import TokenBucketLimiter, format_retry_after
 from app.db.models import User
 from app.db.session import get_session
@@ -40,17 +42,45 @@ def get_redis(request: Request) -> Redis:
 async def get_current_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
     session: Annotated[AsyncSession, Depends(get_session)],
+    redis: Annotated[Redis, Depends(get_redis)],
 ) -> User:
     """Bearer JWT -> User row. The single guard every protected route uses."""
     if credentials is None:
         raise UnauthorizedError("Missing bearer token.")
     user_id = decode_access_token(credentials.credentials)
+    # Spend the per-account budget before the DB lookup: a token holder can
+    # never turn the row fetch into a free amplification loop.
+    await enforce_user_rate_limit(redis, user_id)
     user: User | None = await session.get(User, user_id)
     if user is None:
         # Token is valid but the account is gone (deleted): never pretend it
         # belongs to someone else — 401, not 404, to avoid account probing.
         raise UnauthorizedError("Unknown user.")
     return user
+
+
+async def enforce_user_rate_limit(redis: Redis, user_id: uuid.UUID) -> None:
+    """Global per-account bucket (Phase 11).
+
+    Keyed by the user id with an EMPTY ip on purpose: the bucket follows the
+    account, not the network path, so switching IPs does not mint a fresh
+    budget and NAT users are not punished for each other's traffic.
+    """
+    settings = get_settings()
+    limiter = TokenBucketLimiter(redis, settings.RATELIMIT_NAMESPACE)
+    result = await limiter.hit(
+        "user", str(user_id), "", settings.USER_RATELIMIT_PER_MINUTE
+    )
+    if not result.allowed:
+        RATE_LIMITED.labels(surface="user").inc()
+        raise RateLimitedError(
+            message=(
+                "Too many requests. You can try again in "
+                f"{format_retry_after(result.retry_after_seconds)}."
+            ),
+            details={"retry_after_seconds": result.retry_after_seconds},
+            headers={"Retry-After": str(result.retry_after_seconds)},
+        )
 
 
 async def enforce_bucket_rate_limit(
@@ -74,6 +104,7 @@ async def enforce_bucket_rate_limit(
     ip = request.client.host if request.client else "unknown"
     result = await limiter.hit(bucket, key, ip, per_minute)
     if not result.allowed:
+        RATE_LIMITED.labels(surface=bucket).inc()
         # Machines read the Retry-After header; humans read the body.
         raise RateLimitedError(
             message=(
@@ -95,6 +126,14 @@ async def enforce_auth_rate_limit(
 ) -> None:
     """Token-bucket gate for one auth request (spec PHASE 3).
 
+    TWO buckets are spent per request (Phase 11):
+
+    1. a coarse per-IP bucket shared by register/login/refresh
+       (`AUTH_IP_RATELIMIT_PER_MINUTE`, 120/min) — without it one IP can spray
+       distinct emails, because each new email mints a fresh
+       (bucket, sha256(email), IP) bucket;
+    2. the fine bucket keyed by IP + sha256(email) at the endpoint's knob.
+
     Called INSIDE the register/login/refresh handlers (P3-5): the bucket key
     includes the body's email, which a parameter-less dependency factory
     cannot see. /refresh passes the token-owner's email resolved from the
@@ -102,9 +141,18 @@ async def enforce_auth_rate_limit(
     garbage tokens).
 
     Behind a proxy `ip` is the proxy's IP unless X-Forwarded-For is trusted;
-    that switch lands with the deployment phase.
+    the deployment phase terminates TLS at the host's reverse proxy and the
+    compose network is the trust boundary.
     """
     settings = get_settings()
+    await enforce_bucket_rate_limit(
+        request,
+        redis,
+        bucket="auth_ip",
+        key="",
+        per_minute=settings.AUTH_IP_RATELIMIT_PER_MINUTE,
+        action=action,
+    )
     if bucket == "register":
         per_minute = settings.REGISTER_RATELIMIT_PER_MINUTE
     elif bucket == "login":

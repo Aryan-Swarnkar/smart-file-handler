@@ -5,8 +5,9 @@ jpeg / png / webp / gif / pdf; anything else -> kind=other (stored, browsable,
 doc_topic="other" — nothing to process). A fake .jpg that is really an .exe
 must never reach the image pipeline: sniff wins over the declared type.
 
-SVG/HTML rejection arrives with the Phase 5 complete-upload rewrite; today
-their bytes simply classify as other. Pure functions only — no I/O, no ML.
+SVG/HTML markup is refused outright by the complete-upload path
+(`is_rejected_markup`) so it can never become kind=other and be re-served
+inline. Pure functions only — no I/O, no ML.
 """
 
 from __future__ import annotations
@@ -61,7 +62,7 @@ def is_rejected_markup(head: bytes) -> bool:
     return any(probe.startswith(p) for p in _MARKUP_PROBES)
 
 
-def sniff(filename: str, head: bytes) -> SniffResult:
+def sniff(head: bytes) -> SniffResult:
     """Classify by bytes only — the declared extension is never consulted
     for the allowlist (a .png named .txt is still an image; sniff wins).
     Never raises."""

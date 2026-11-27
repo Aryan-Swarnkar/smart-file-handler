@@ -16,7 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # app/core/config.py -> app/core -> app -> project root
@@ -73,6 +73,21 @@ class Settings(BaseSettings):
     # purpose: a public link is unauthenticated and password guessing lands
     # here.
     PUBLIC_LINK_RATELIMIT_PER_MINUTE: int = 60
+    # ... and a COARSE per-IP bucket shared by every token, spent first. The
+    # fine bucket is keyed token+IP, so without this one IP could probe an
+    # unlimited number of distinct tokens (each new token = a fresh bucket).
+    PUBLIC_LINK_IP_RATELIMIT_PER_MINUTE: int = 120
+    # Phase 11: global per-USER bucket on every authenticated request. Keyed by
+    # user id (never IP, which would punish NAT and reward IP rotation), it
+    # stops one account from turning search/download into a CPU/storage DoS.
+    # 10 req/s sustained is far above real UI use and configurable for load
+    # tests.
+    USER_RATELIMIT_PER_MINUTE: int = 600
+    # Phase 11: coarse per-IP bucket on register/login/refresh, on TOP of the
+    # per-(email,IP) bucket. One IP can otherwise spray distinct emails (each
+    # new email mints a fresh bucket); 120/min is far above a real user and
+    # far below a scripted spray.
+    AUTH_IP_RATELIMIT_PER_MINUTE: int = 120
 
     # --- infrastructure ------------------------------------------------------
     DATABASE_URL: str
@@ -175,10 +190,44 @@ class Settings(BaseSettings):
     # --- HTTP -------------------------------------------------------------------
     # Comma-separated origins; empty string disables CORS middleware.
     CORS_ORIGINS: str = ""
+    # Phase 11: maximum JSON/API request body. Upload bytes never pass through
+    # the API (presigned PUT straight to object storage), so 1 MiB is generous
+    # for every real body and small enough that a memory-exhaustion attempt is
+    # refused before it is buffered.
+    MAX_REQUEST_BODY_BYTES: int = 1024 * 1024
+
+    # --- observability (Phase 11) ------------------------------------------------
+    # Bearer token for the operational endpoints (/metrics and the detailed
+    # /readyz). The API serves metrics on the SAME port as the app, so a public
+    # deployment would otherwise publish route names, traffic, error rates and
+    # outbox backlog. REQUIRED in production (startup refuses without it);
+    # empty in development, where the stack is bound to 127.0.0.1 only.
+    OPS_TOKEN: SecretStr | None = None
+    # Opt-in: with OTEL_ENABLED=false the global tracer stays a no-op and no
+    # traceparent is written to outbox payloads.
+    OTEL_ENABLED: bool = False
+    OTEL_EXPORTER_OTLP_ENDPOINT: str = ""
+    OTEL_SERVICE_NAME: str = "smart-file-handler-api"
+    OTEL_SAMPLE_RATIO: float = 1.0
+    OTEL_EXPORT_TIMEOUT: float = 5.0
+    # Prometheus scrape ports for the non-API processes (the API serves
+    # /metrics on its own port). The relay also samples outbox lag and queue
+    # depth on this cadence.
+    WORKER_METRICS_PORT: int = 9101
+    RELAY_METRICS_PORT: int = 9102
+    METRICS_SAMPLE_SECONDS: float = 15.0
 
     @property
     def is_production(self) -> bool:
         return self.ENV == "production"
+
+    @property
+    def ops_token(self) -> str | None:
+        """OPS_TOKEN as a plain string, None when unset/empty (dev)."""
+        if self.OPS_TOKEN is None:
+            return None
+        value = self.OPS_TOKEN.get_secret_value().strip()
+        return value or None
 
     @property
     def cors_origins(self) -> list[str]:
@@ -191,6 +240,7 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _validate_secrets(self) -> Settings:
         """Reject weak secrets in production. Dev/test stay frictionless."""
+        token = self.ops_token
         if self.is_production:
             if len(self.SECRET_KEY) < SECRET_KEY_MIN_LENGTH:
                 raise ValueError(
@@ -199,6 +249,19 @@ class Settings(BaseSettings):
                 )
             if self.SECRET_KEY.strip().lower() in _SECRET_KEY_PLACEHOLDERS:
                 raise ValueError("SECRET_KEY cannot be a placeholder in production")
+            # Fail closed: a production API without an ops token would publish
+            # /metrics (route names, traffic, error rates, backlog) on its
+            # public port.
+            if token is None:
+                raise ValueError("OPS_TOKEN is required in production")
+            if len(token) < SECRET_KEY_MIN_LENGTH:
+                raise ValueError(
+                    f"OPS_TOKEN must be at least {SECRET_KEY_MIN_LENGTH} characters"
+                )
+        elif token is not None and len(token) < SECRET_KEY_MIN_LENGTH:
+            raise ValueError(
+                f"OPS_TOKEN must be at least {SECRET_KEY_MIN_LENGTH} characters"
+            )
         return self
 
 

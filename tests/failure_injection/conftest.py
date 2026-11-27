@@ -242,12 +242,19 @@ class FakeBroker:
     def __init__(self, fail: Exception | None = None) -> None:
         self.sent: list[tuple[str, str]] = []
         self.sent_kwargs: list[tuple[str, dict[str, str]]] = []
+        self.sent_headers: list[dict[str, str]] = []
         self.fail = fail
 
-    def send_task(self, name: str, kwargs: dict[str, str] | None = None) -> None:
+    def send_task(
+        self,
+        name: str,
+        kwargs: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         if self.fail is not None:
             raise self.fail
         self.sent_kwargs.append((name, dict(kwargs or {})))
+        self.sent_headers.append(dict(headers or {}))
         self.sent.append((name, (kwargs or {}).get("file_id", "")))
 
 

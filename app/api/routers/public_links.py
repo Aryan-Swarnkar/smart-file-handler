@@ -40,12 +40,28 @@ router = APIRouter(prefix="/s", tags=["public"])
 
 
 async def _limit(request: Request, redis: RedisClient, token: str) -> None:
+    """Two buckets per anonymous request, coarse first.
+
+    The fine bucket is keyed token+IP: an attacker probing distinct tokens gets
+    a fresh bucket for each. The per-IP bucket closes that hole (and bounds
+    password guessing across many links from one host); the fine bucket still
+    protects a single link when the attacker rotates IPs.
+    """
+    settings = get_settings()
+    await enforce_bucket_rate_limit(
+        request,
+        redis,
+        bucket="public_link_ip",
+        key="",
+        per_minute=settings.PUBLIC_LINK_IP_RATELIMIT_PER_MINUTE,
+        action="public link",
+    )
     await enforce_bucket_rate_limit(
         request,
         redis,
         bucket="public_link",
         key=token,
-        per_minute=get_settings().PUBLIC_LINK_RATELIMIT_PER_MINUTE,
+        per_minute=settings.PUBLIC_LINK_RATELIMIT_PER_MINUTE,
         action="public link",
     )
 

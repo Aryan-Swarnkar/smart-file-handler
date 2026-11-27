@@ -4,12 +4,24 @@ services:
     # citext are in contrib and created by the initial migration.
     image: postgres:16-alpine
     restart: unless-stopped
+    # Phase 11: pg_stat_statements needs the library preloaded BEFORE the
+    # extension can be created (migration 20261120_pg_stat_statements). The
+    # data volume is untouched by a container recreate.
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_preload_libraries=pg_stat_statements"
+      - "-c"
+      - "pg_stat_statements.max=10000"
+      - "-c"
+      - "pg_stat_statements.track=all"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-smart_file_handler}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
     ports:
-      - "5433:5432" # host 5432 is taken by a stale stage-1 container (beta-db-1)
+      # Loopback only: the dev database must never be reachable from the LAN.
+      - "127.0.0.1:5433:5432" # host 5432 is taken by a stale stage-1 container (beta-db-1)
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -24,7 +36,7 @@ services:
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -50,8 +62,10 @@ services:
       - "-s3.port=8333"
       - "-s3.config=/etc/seaweedfs/s3.json"
     ports:
-      - "9000:8333" # host 9000 => .env S3_ENDPOINT_URL stays http://localhost:9000
-      - "9333:9333"
+      # Loopback only: presigned URLs use http://localhost:9000 (same host), so
+      # the browser still reaches it; the LAN does not. The master UI (9333) is
+      # deliberately NOT published — nothing on the host needs it.
+      - "127.0.0.1:9000:8333" # host 9000 => .env S3_ENDPOINT_URL stays http://localhost:9000
     volumes:
       - s3_data:/data
       - ./deploy/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
@@ -83,7 +97,9 @@ services:
       target: api
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      # Loopback only: Vite runs on the same host. The public deployment
+      # (Phase 13) puts Caddy/Funnel in front; nothing else publishes a port.
+      - "127.0.0.1:8000:8000"
     environment:
       ENV: ${ENV:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
@@ -101,7 +117,17 @@ services:
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-minioadmin}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-minioadmin}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
+      MAX_REQUEST_BODY_BYTES: ${MAX_REQUEST_BODY_BYTES:-1048576}
       CORS_ORIGINS: ${CORS_ORIGINS:-}
+      # Phase 11 ops guard: empty in development (loopback-only stack); the
+      # production compose supplies a >=32-char token (config refuses to start
+      # in production without one). /metrics and /readyz require it when set.
+      OPS_TOKEN: ${OPS_TOKEN:-}
+      # Phase 11 observability: off by default; the observability overlay turns
+      # it on and points it at Jaeger.
+      OTEL_ENABLED: ${OTEL_ENABLED:-0}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_SERVICE_NAME: smart-file-handler-api
     mem_limit: 512m
     # Healthcheck: python is in the image (curl is not).
     healthcheck:
@@ -157,6 +183,10 @@ services:
       CLAMAV_HOST: clamav
       CLAMAV_PORT: ${CLAMAV_PORT:-3310}
       ML_STUB: ${ML_STUB:-1}
+      OTEL_ENABLED: ${OTEL_ENABLED:-0}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_SERVICE_NAME: smart-file-handler-worker
+      WORKER_METRICS_PORT: ${WORKER_METRICS_PORT:-9101}
     mem_limit: 512m
     depends_on:
       postgres:
@@ -213,6 +243,10 @@ services:
       SECRET_KEY: ${SECRET_KEY}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-smart_file_handler}
       REDIS_URL: redis://redis:6379/0
+      OTEL_ENABLED: ${OTEL_ENABLED:-0}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_SERVICE_NAME: smart-file-handler-relay
+      RELAY_METRICS_PORT: ${RELAY_METRICS_PORT:-9102}
     mem_limit: 256m
     depends_on:
       postgres:

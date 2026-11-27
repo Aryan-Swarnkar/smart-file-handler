@@ -20,7 +20,6 @@ from app.db.models import Permission, PermissionRole, User
 from app.repositories.folders import MAX_TREE_DEPTH
 
 SharedSort = Literal["name", "created_at"]
-SharedItemType = Literal["file", "folder"]
 
 
 class GrantRow(NamedTuple):

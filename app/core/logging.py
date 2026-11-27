@@ -16,10 +16,10 @@ import contextvars
 import logging
 import sys
 import uuid
-from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 import structlog
+from opentelemetry import trace
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from structlog.typing import Processor
@@ -27,9 +27,6 @@ from structlog.typing import Processor
 request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
     "request_id", default="-"
 )
-
-ASGIAppT = Callable[[Scope, Receive, Send], Awaitable[None]]
-
 
 def new_request_id() -> str:
     # hex form: compact, URL-safe, no dashes to break naive log greps.
@@ -43,6 +40,21 @@ def _add_request_id(
     return event_dict
 
 
+def _add_trace_context(
+    logger: Any, method_name: str, event_dict: dict[str, Any]
+) -> dict[str, Any]:
+    """Correlate log lines with the active span (Phase 11).
+
+    With tracing disabled the current span is the no-op span and nothing is
+    added, so log shape is unchanged for the normal dev stack.
+    """
+    span_context = trace.get_current_span().get_span_context()
+    if span_context.is_valid:
+        event_dict.setdefault("trace_id", format(span_context.trace_id, "032x"))
+        event_dict.setdefault("span_id", format(span_context.span_id, "016x"))
+    return event_dict
+
+
 def _shared_processors() -> list[Any]:
     return [
         structlog.contextvars.merge_contextvars,
@@ -50,6 +62,7 @@ def _shared_processors() -> list[Any]:
         structlog.processors.TimeStamper(fmt="iso", utc=True),
         structlog.processors.dict_tracebacks,
         _add_request_id,
+        _add_trace_context,
     ]
 
 

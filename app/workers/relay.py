@@ -33,6 +33,11 @@ import contextlib
 import signal
 
 from celery import Celery
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind
+from prometheus_client import start_http_server
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -43,11 +48,22 @@ from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
+from app.core.metrics import (
+    CELERY_QUEUE_DEPTH,
+    OUTBOX_OLDEST_UNPUBLISHED_AGE,
+    OUTBOX_UNPUBLISHED_ROWS,
+)
+from app.core.tracing import (
+    configure_tracing,
+    extract_trace_context,
+    instrument_celery,
+)
 from app.repositories.outbox import OutboxClaim, OutboxRepository
 from app.workers.celery_app import celery_app
 from app.workers.pause import pipeline_clear
 
 logger = get_logger(__name__)
+tracer = trace.get_tracer(__name__)
 
 # The relay's task-mapping. `file.*` events carry file_id (the state
 # machine re-derives everything else from the row); `storage.delete` carries
@@ -105,6 +121,20 @@ def _log_send_failure(claim: OutboxClaim, exc: Exception) -> None:
     )
 
 
+def _trace_headers(claim: OutboxClaim) -> dict[str, str]:
+    """Carry the API's W3C context into the broker message.
+
+    Celery's instrumentation injects its own (child) traceparent into this
+    dict when it is non-empty, which is exactly what chains relay -> worker
+    onto the upload trace.
+    """
+    payload = claim.payload if isinstance(claim.payload, dict) else {}
+    traceparent = payload.get("traceparent")
+    if isinstance(traceparent, str) and traceparent:
+        return {"traceparent": traceparent}
+    return {}
+
+
 async def _cycle(engine: AsyncEngine, broker: Celery) -> int:
     """One pass. Returns the number of rows published (stamped)."""
     settings = get_settings()
@@ -126,9 +156,31 @@ async def _cycle(engine: AsyncEngine, broker: Celery) -> int:
             published_ids.append(claim.id)  # dead-letter by log: stop the churn
             continue
         task_name, kwargs = send
+        headers = _trace_headers(claim)
         try:
-            # 2. kombu is synchronous — never block the loop on it.
-            await asyncio.to_thread(broker.send_task, task_name, kwargs=kwargs)
+            # 2. kombu is synchronous — never block the loop on it. The span
+            # stays current in the worker thread (contextvars are copied by
+            # asyncio.to_thread), so Celery's client instrumentation injects
+            # a child traceparent into `headers` and the worker continues the
+            # SAME trace as the uploading request.
+            parent = extract_trace_context(claim.payload)
+            with tracer.start_as_current_span(
+                "outbox.publish",
+                context=parent,
+                kind=SpanKind.PRODUCER,
+                attributes={
+                    "messaging.system": "celery",
+                    "messaging.destination.name": task_name,
+                    "sfh.outbox.id": claim.id,
+                    "sfh.outbox.event_type": claim.event_type,
+                },
+            ):
+                await asyncio.to_thread(
+                    broker.send_task,
+                    task_name,
+                    kwargs=kwargs,
+                    headers=headers or None,
+                )
         except Exception as exc:
             _log_send_failure(claim, exc)
             break  # broker down: the rest of the batch would fail identically
@@ -143,9 +195,32 @@ async def _cycle(engine: AsyncEngine, broker: Celery) -> int:
     return stamped
 
 
+async def _sample_metrics(engine: AsyncEngine, redis: Redis, queue: str) -> None:
+    """Refresh the relay-owned gauges (outbox lag/count, broker queue depth).
+
+    Best-effort: a scrape-time DB/Redis hiccup must never stop the relay, so
+    failures are logged at debug and the gauges keep their last value.
+    """
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            count, age = await OutboxRepository(session).unpublished_stats()
+        OUTBOX_UNPUBLISHED_ROWS.set(count)
+        OUTBOX_OLDEST_UNPUBLISHED_AGE.set(age)
+    except Exception as exc:  # DB down: keep serving, log quietly
+        logger.debug("relay_metrics_db_failed", error=str(exc)[:200])
+    try:
+        CELERY_QUEUE_DEPTH.set(float(await redis.llen(queue)))
+    except (RedisError, OSError) as exc:
+        logger.debug("relay_metrics_redis_failed", error=str(exc)[:200])
+
+
 async def main() -> None:
     settings = get_settings()
     configure_logging(level=settings.LOG_LEVEL, log_format=settings.LOG_FORMAT)
+    provider = configure_tracing(settings, "smart-file-handler-relay")
+    instrument_celery(provider)
+    queue = str(celery_app.conf.task_default_queue or "celery")
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -154,11 +229,27 @@ async def main() -> None:
             loop.add_signal_handler(sig, stop.set)
 
     engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+    redis = Redis.from_url(
+        settings.REDIS_URL, decode_responses=True, socket_connect_timeout=2
+    )
+    httpd = None
+    try:
+        httpd, _ = start_http_server(
+            settings.RELAY_METRICS_PORT, addr="0.0.0.0"
+        )
+    except OSError as exc:
+        logger.warning(
+            "relay_metrics_port_unavailable",
+            port=settings.RELAY_METRICS_PORT,
+            error=str(exc)[:200],
+        )
     logger.info(
         "relay_started",
         poll_seconds=settings.RELAY_POLL_SECONDS,
         batch_size=settings.RELAY_BATCH_SIZE,
+        metrics_port=settings.RELAY_METRICS_PORT,
     )
+    next_sample = 0.0
     try:
         while not stop.is_set():
             try:
@@ -173,6 +264,9 @@ async def main() -> None:
                 raise
             except Exception:
                 logger.exception("relay_cycle_failed")
+            if loop.time() >= next_sample:
+                await _sample_metrics(engine, redis, queue)
+                next_sample = loop.time() + settings.METRICS_SAMPLE_SECONDS
             try:
                 # Sleep that doubles as a responsive shutdown wait.
                 with contextlib.suppress(TimeoutError):
@@ -182,7 +276,10 @@ async def main() -> None:
             except asyncio.CancelledError:
                 raise
     finally:
+        await redis.aclose()
         await engine.dispose()
+        if httpd is not None:
+            httpd.shutdown()
         logger.info("relay_stopped")
 
 

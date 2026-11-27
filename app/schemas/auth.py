@@ -44,8 +44,11 @@ class TokenPair(BaseModel):
 
 
 class RefreshIn(BaseModel):
-    refresh_token: str = Field(min_length=1)
+    # A real token is 43 chars (32 bytes, url-safe). The cap rejects absurd
+    # input before it reaches SHA-256/SQL (the JSON body cap alone allows
+    # 1 MiB).
+    refresh_token: str = Field(min_length=1, max_length=512)
 
 
 class LogoutIn(BaseModel):
-    refresh_token: str = Field(min_length=1)
+    refresh_token: str = Field(min_length=1, max_length=512)

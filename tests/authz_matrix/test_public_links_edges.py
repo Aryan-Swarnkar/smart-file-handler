@@ -90,18 +90,20 @@ async def test_hardening_headers_on_every_error_shape(
     assert_hardened(limited)
 
 
-async def test_hardening_headers_are_scoped_to_the_public_surface(
+async def test_hardening_headers_are_global_with_public_surface_overrides(
     client: AsyncClient,
 ) -> None:
+    # Phase 11: security headers (including `no-store`) are global; the /s/
+    # scope additionally pins Referrer-Policy to `no-referrer` (assert_hardened).
     health = await client.get("/healthz")
     assert health.status_code == 200
-    assert health.headers.get("cache-control") != "no-store"
-    assert "referrer-policy" not in health.headers
+    assert health.headers["cache-control"] == "no-store"
+    assert health.headers["referrer-policy"] == "strict-origin-when-cross-origin"
 
     unauth = await client.get("/folders/root")
     assert unauth.status_code == 401
-    assert unauth.headers.get("cache-control") != "no-store"
-    assert "referrer-policy" not in unauth.headers
+    assert unauth.headers["cache-control"] == "no-store"
+    assert unauth.headers["referrer-policy"] == "strict-origin-when-cross-origin"
 
 
 async def test_quarantined_file_kills_its_existing_link(

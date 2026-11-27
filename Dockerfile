@@ -27,7 +27,7 @@ USER appuser
 
 FROM runtime-common AS api
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-server-header"]
 
 FROM runtime-common AS worker
 # Placeholder until the Celery worker lands (Phase 6): the container must boot

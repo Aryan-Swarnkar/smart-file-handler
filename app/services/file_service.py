@@ -49,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.errors import ConflictError, DomainValidationError, NotFoundError
 from app.core.logging import get_logger, request_id_var
+from app.core.metrics import QUOTA_REJECTIONS
 from app.db.models import File, FileKind, FileStatus
 from app.repositories.files import FileRepository, Page, decode_cursor
 from app.repositories.folders import FolderRepository
@@ -174,6 +175,7 @@ class FileService:
         # One conditional UPDATE: the race for the last free bytes is decided
         # atomically inside PG. No row updated → over quota → 409.
         if not await self._quota.reserve(owner_id, size):
+            QUOTA_REJECTIONS.inc()
             raise ConflictError(
                 "Storage quota exceeded.",
                 code="quota_exceeded",
@@ -282,7 +284,7 @@ class FileService:
                 code="rejected_type",
             )
 
-        sniffed = sniff(file.original_name, head_bytes)
+        sniffed = sniff(head_bytes)
         sha256 = await self._hash_object(file.storage_key)
 
         # ONE transaction: conditional transition + outbox announcement.

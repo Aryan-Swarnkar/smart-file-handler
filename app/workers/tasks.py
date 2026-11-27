@@ -43,6 +43,7 @@ from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
+from app.core.metrics import job_timer, record_job_failure, timed_job
 from app.db.models import FileKind, FileStatus
 from app.repositories.files import FileFacts, FileRepository
 from app.repositories.outbox import OutboxRepository
@@ -393,6 +394,7 @@ def _run_purge_task(
         item_id = uuid.UUID(raw_id)
     except ValueError:
         logger.error(f"{label}_bad_id", item_id=str(raw_id)[:64])
+        record_job_failure(label, "bad_id")
         return
     try:
         asyncio.run(handler(item_id))
@@ -415,6 +417,7 @@ def _run_purge_task(
             error_type=type(exc).__name__,
             error=str(exc)[:200],
         )
+        record_job_failure(label, "retries_exhausted")
 
 
 async def _mark_failed(file_id: uuid.UUID, reason: str) -> None:
@@ -455,8 +458,10 @@ def _terminal_failed(task: _TaskLike, file_id: uuid.UUID, reason: str) -> None:
     logger.error(
         "process_file_terminal_failed", file_id=str(file_id), reason=reason[:200]
     )
+    record_job_failure("process_file", reason.split(":", 1)[0])
 
 
+@timed_job("process_file")
 def _process_file_body(task: _TaskLike, file_id: str) -> None:
     """Task body, isolated from Celery plumbing. Outcomes: success (row
     `done` or a justified no-op), a celery retry, or terminal `failed` with
@@ -468,6 +473,7 @@ def _process_file_body(task: _TaskLike, file_id: str) -> None:
         # dead-letters malformed payloads before they get here; this is the
         # last-line log.
         logger.error("process_file_bad_file_id", file_id=file_id[:64])
+        record_job_failure("process_file", "bad_file_id")
         return
 
     reason: str | None = None
@@ -522,6 +528,11 @@ def delete_object(self: Any, storage_key: str) -> None:
     object that no row references any more (the row is already deleted by
     the time this task runs).
     """
+    with job_timer("delete_object"):
+        _delete_object_body(self, storage_key)
+
+
+def _delete_object_body(self: Any, storage_key: str) -> None:
     if not isinstance(storage_key, str) or not storage_key:
         # Poison message last-line defense: the relay dead-letters malformed
         # payloads before they get here; log loudly and stop.
@@ -548,6 +559,7 @@ def delete_object(self: Any, storage_key: str) -> None:
             error_type=type(exc).__name__,
             error=str(exc)[:200],
         )
+        record_job_failure("delete_object", "retries_exhausted")
         return
     logger.info("object_deleted", storage_key=storage_key)
 
@@ -559,7 +571,8 @@ def delete_object(self: Any, storage_key: str) -> None:
 )
 def purge_folder(self: Any, folder_id: str) -> None:
     """Permanently delete one trashed folder subtree (relay: folder.purge)."""
-    _run_purge_task(self, folder_id, _purge_folder, label="purge_folder")
+    with job_timer("purge_folder"):
+        _run_purge_task(self, folder_id, _purge_folder, label="purge_folder")
 
 
 @celery_app.task(
@@ -569,4 +582,5 @@ def purge_folder(self: Any, folder_id: str) -> None:
 )
 def purge_file(self: Any, file_id: str) -> None:
     """Permanently delete one trashed file (relay: file.purge)."""
-    _run_purge_task(self, file_id, _purge_file, label="purge_file")
+    with job_timer("purge_file"):
+        _run_purge_task(self, file_id, _purge_file, label="purge_file")

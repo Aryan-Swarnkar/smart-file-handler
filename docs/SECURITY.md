@@ -213,3 +213,232 @@ by `labels.user_id`: another account's label id is indistinguishable from a ghos
 id (`404`), so the browse surface cannot be used to enumerate other users' labels or
 their file counts. Both listings are keyset-paginated and exclude trashed files and
 files inside trashed folders, matching the drive view.
+
+## Unauthenticated surface (Phase 11 — explicit allowlist, enforced by tests)
+
+The API answers exactly these paths without a bearer token:
+
+| Path | Why it is public | Abuse control |
+| --- | --- | --- |
+| `/` | liveness of the process and its name only (`service`, `status`) | none needed |
+| `/healthz` | constant `{"status": "ok"}`, leaks nothing | none needed |
+| `/auth/register`, `/auth/login` | mint the first credential | per-(email,IP) + coarse per-IP bucket |
+| `/auth/refresh`, `/auth/logout` | act on the refresh token in the body | per-IP bucket, token length cap |
+| `/s/{token}` (+ `/folders/…`, `/files/…`) | share links are the product feature | token+IP and coarse per-IP buckets |
+| `/readyz` | readiness probe | **Bearer `OPS_TOKEN` when configured; always in production** |
+| `/metrics` | Prometheus scrape | **Bearer `OPS_TOKEN` when configured; always in production** |
+
+Every other route depends on `get_current_user` (directly, or through a service
+dependency), and `tests/test_public_surface.py::test_every_route_is_public_by_allowlist_or_authenticated`
+walks the real router table and fails if a route is neither on this list nor
+guarded. A stale allowlist entry also fails the suite, so a deleted route cannot
+silently bless a future one with the same path.
+
+`/readyz` names the failing dependency and `/metrics` exposes route names, status
+codes, latency and outbox backlog — reconnaissance material — so both are behind a
+constant-time Bearer check (`app/core/ops.py`). In development the token is empty
+and the whole stack is bound to `127.0.0.1`; in production `OPS_TOKEN` is
+**required** and the app refuses to start without a ≥32-character value. The
+check fails closed (404) if an app is somehow built with `ENV=production` and no
+token.
+
+Development-only extras: `/docs`, `/redoc`, `/openapi.json` are **disabled in
+production** (a complete map of every route, parameter and schema is free
+reconnaissance) and the CSP is relaxed for them in development only, because
+Swagger UI loads its assets from a CDN.
+
+### Production requirements (checked in Phase 13, documented here)
+
+These are deployment invariants, not code paths:
+
+- Only the reverse proxy publishes a port; Postgres, Redis, object storage and
+  the API stay on the internal network. The dev compose file binds every published
+  port to `127.0.0.1` for the same reason.
+- `OPS_TOKEN` is set to a random ≥32-character value and the reverse proxy also
+  denies `/metrics`, `/docs`, `/openapi.json` and `/readyz` on the public
+  hostname; Prometheus scrapes the API over the internal network with an
+  `authorization.credentials_file`.
+- Redis runs with `requirepass`; object storage uses a scoped key limited to the
+  app bucket instead of the admin credentials; Postgres, Redis and Grafana get
+  distinct strong secrets.
+- TLS terminates at the proxy, which forwards `X-Forwarded-*`; uvicorn runs with
+  `--proxy-headers --forwarded-allow-ips=<proxy>` so the rate limiter and the
+  audit trail see the real client, not the proxy.
+
+## Threat model (Phase 11)
+
+Scope: the HTTP API and the async pipeline. The web client and the host OS are out
+of scope; the deployment (Phase 13) adds TLS, a reverse proxy and network
+isolation. Each row states the attack, the control, and where it lives.
+
+### 1. IDOR / broken object-level authorization
+
+**Attack:** change a file/folder/grant/link id to one you do not own and read or
+mutate it.
+
+**Control:** every service method takes an explicit `actor` and calls
+`AccessService.resolve_role(actor, resource)` before doing anything. The lookup is
+one recursive-CTE statement per resource type; a `None` role raises `NotFoundError`
+(404), never 403. Trashed chains resolve to `None` for non-owners, so trashed ids
+cannot be probed either. Public-link routes resolve the token, not the id, and
+apply the same "hide what you cannot see" rule.
+
+**Why 404 and not 403:** a 403 confirms the resource exists; the API never gives
+that away. Covered by the Phase 4 authz matrix and Phase 8/10 cross-phase tests.
+
+### 2. Upload attacks (malware, oversized bodies, type confusion)
+
+**Attack:** upload malware, a polyglot/SVG that executes in a browser, a body that
+exhausts memory, or bytes that claim to be one size and are another.
+
+**Controls:**
+
+- Every completed upload is scanned by ClamAV before the row becomes `done`
+  (`Status=quarantined` on an infected verdict, quota released, object deleted).
+  A ClamAV outage is retryable — the pipeline never marks a maybe-clean file clean.
+- Markup types (`svg`, `html`, `<?xml`) are rejected at `/complete` with
+  `422 rejected_type`; the object is deleted and the quota reservation released.
+- Declared size must equal the stored size; sha256 of the stored bytes must equal
+  the hash recorded at `/complete` (integrity only — **not** dedup).
+- Image and PDF decoders are guarded: Pillow's header probe plus
+  `MAX_IMAGE_PIXELS`, `CLAMAV_STREAM_MAX_BYTES` before streaming, and a
+  `PDF_TEXT_CHAR_CAP` that also keeps the generated tsvector under Postgres's
+  1 MB limit.
+- JSON bodies are capped at `MAX_REQUEST_BODY_BYTES` (1 MiB) and refused with
+  `413 payload_too_large` before being buffered. Upload bytes never traverse the
+  API: the client PUTs straight to object storage with a presigned, short-lived
+  URL.
+
+### 3. Public-link guessing and revocation races
+
+**Attack:** brute-force `/s/{token}`; keep using a link after it is revoked; use a
+link on content the owner cannot see any more.
+
+**Controls:** tokens are 32 random bytes (`secrets.token_urlsafe(32)`), only their
+sha256 is stored, comparison is by hash lookup, and the anonymous surface has two
+buckets: a coarse per-IP bucket (`PUBLIC_LINK_IP_RATELIMIT_PER_MINUTE`, 120/min)
+spent **before** a fine token+IP bucket (`PUBLIC_LINK_RATELIMIT_PER_MINUTE`,
+60/min). The coarse bucket matters because the fine one is keyed by token: an
+attacker probing distinct tokens would otherwise get a fresh bucket per guess.
+Every request re-reads the link and re-resolves visibility (no authz cache,
+stateless API), so revocation and permission changes apply on the next request.
+`/s/` responses are `Cache-Control: no-store`, `Referrer-Policy: no-referrer`,
+`X-Content-Type-Options: nosniff` — including the 404/429 paths that a scanner
+probes. Optional argon2 link passwords are verified server-side; the password hash
+never leaves the row.
+
+### 4. Account/email enumeration
+
+**Attack:** learn which emails have accounts through registration, login or
+share-by-email.
+
+**Controls:** registration returns the same shape whether or not the address is
+taken; login returns one generic 401 and equalizes timing for unknown accounts;
+share-by-email returns the same 404 for "no such account" and "not your item"
+(documented trade-off above: sharing is only usable if a typo is reported as a
+non-result). All three surfaces are rate-limited. `docs/SECURITY.md` keeps the
+residual risk explicit rather than pretending it is zero.
+
+### 5. Credential stuffing / brute force / spray
+
+**Attack:** guess passwords, or spray many accounts from one IP.
+
+**Controls:** argon2id hashing (cost is the throttle of last resort), atomic Redis
+token buckets on register/login/refresh keyed by `sha256(email)+IP`, and — added in
+Phase 11 — a coarse per-IP bucket (`AUTH_IP_RATELIMIT_PER_MINUTE`, 120/min) shared
+by all three endpoints, so minting new emails does not mint new buckets. Refresh
+tokens rotate per use; reuse of a rotated token revokes the whole family. Buckets
+fail open on Redis outage (availability over strictness), with argon2 still
+bounding the damage, and the event is logged.
+
+### 6. SSRF
+
+**Not applicable as an inbound request-forgery surface:** the API never fetches a
+user-supplied URL. The only outbound calls are to Postgres, Redis, object storage
+(configured endpoints), ClamAV (configured host) and the OTLP collector (operator
+config). Presigned URLs point at the configured storage endpoint; the browser, not
+the server, performs the PUT. A future "import from URL" feature would need its own
+allowlist and is out of scope.
+
+### 7. Zip bombs / decompression and pixel bombs
+
+**Attack:** a tiny upload that expands into unbounded work or memory.
+
+**Controls:** archive contents are not extracted at all (ClamAV scans the archive
+bytes in INSTREAM mode); the EICAR-in-ZIP test is the reference case. Images are
+header-probed and rejected before decode above `MAX_IMAGE_PIXELS`; Pillow's own
+`MAX_IMAGE_PIXELS` is armed as a decode-time net. PDFs are parsed with a page
+iterator and a text cap; the per-task soft/hard time limits bound CPU, and a
+worker killed at the hard limit is redelivered rather than silently lost.
+
+### 8. Secret leakage through logs and errors
+
+**Attack:** read tokens, passwords or presigned URLs out of logs, error bodies or
+trace attributes.
+
+**Controls:** the error envelope carries a code, a message, an optional
+`details` field and the request id — never a stack trace; unexpected exceptions
+are logged server-side and returned as a generic 500. `tests/test_hardening.py`
+scans every `logger.*(...)` call for secret field names and captures a real
+register/login flow, asserting the password and both tokens never appear in the
+captured events. Trace instrumentation is configured to capture no HTTP headers
+(`http_capture_headers_*` left unset), so `Authorization` and `Cookie` never enter
+a span attribute. Log lines carry `request_id` and, when tracing is on,
+`trace_id`/`span_id` for correlation without payloads.
+
+### 9. Cross-site and browser-side attacks
+
+**Controls (Phase 11):** global `X-Content-Type-Options: nosniff`,
+`X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`,
+`Permissions-Policy`, `Cross-Origin-Opener-Policy`,
+`Cross-Origin-Resource-Policy`, `X-Permitted-Cross-Domain-Policies: none`,
+`Cache-Control: no-store` and a `default-src 'none'; frame-ancestors 'none'`
+CSP on **every** response, including errors. The API serves JSON only, so the
+strictest CSP is also the correct one; the only exception is the development
+Swagger/ReDoc page, which needs its CDN assets and does not exist in production.
+`no-store` is deliberate: responses carry per-user metadata, share tokens and
+presigned URLs, and no shared cache may keep a copy. HSTS is sent only in
+production (TLS is terminated by the reverse proxy; sending it in development
+would poison localhost). CORS is an explicit allowlist of methods and headers
+with `allow_credentials=False`: auth is Bearer-only, so a hostile origin has no
+ambient session to ride.
+
+### 10. Resource exhaustion / abuse of the async pipeline
+
+**Attack:** flood the outbox or the queue, or make one item expensive.
+
+**Controls:** quota is reserved atomically before an upload row exists; upload
+sessions expire (`UPLOAD_TTL_SECONDS`) and are reaped by the sweeper; relay
+batches are bounded (`RELAY_BATCH_SIZE`); tasks are idempotent and conditional, so
+duplicate deliveries are no-ops; per-task soft/hard limits bound runtime and the
+broker visibility timeout is strictly larger than the hard limit. Phase 11 adds a
+global per-account bucket (`USER_RATELIMIT_PER_MINUTE`, 600/min, keyed by user id
+with no IP component so rotating IPs does not mint budget and NAT users are not
+punished) spent before the user row is even loaded — an authenticated caller can
+no longer turn search or download into a CPU/storage amplification loop. Phase
+12's load test is the evidence for where this starts to hurt; Phase 11 exposes the
+outbox-lag, queue-depth and job-duration metrics needed to see it coming.
+
+### Residual risks (explicit)
+
+- Share-by-email confirms account existence at the rate limit (trade-off above).
+- `audit_log` is kept forever and is not partitioned yet (`docs/SCALING.md`).
+- Behind a reverse proxy the rate limiter sees the proxy's IP unless forwarded
+  headers are trusted; the Phase 13 deployment keeps the proxy and API in one
+  network, runs uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy>`
+  and documents the trust boundary.
+- Per-account limits are only as strong as the account: an attacker with many
+  accounts gets many buckets. Registration is per-IP capped, which is the
+  practical bound for a single host; a distributed botnet is out of scope for a
+  single-VM deployment.
+- There is no email verification, self-service password reset or MFA: adding
+  them needs an outbound mail provider (not free/self-hosted here) and is out of
+  scope for this project. An address can therefore be registered by someone who
+  does not own it; accounts are isolated by design, so the impact is squatting on
+  the address, not access to another user's data. Passwords are argon2id-hashed
+  with an 8-character floor and the auth surface is rate-limited per email+IP and
+  per IP.
+- The public link token is in the URL path by design; `Referrer-Policy` and
+  `no-store` limit leakage, but a user who pastes a link into a chat app has
+  shared the secret itself.
+

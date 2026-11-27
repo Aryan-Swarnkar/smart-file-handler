@@ -16,6 +16,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import text
 
+from app.core.ops import require_ops_access
 from app.db.session import session_factory
 
 router = APIRouter(tags=["health"])
@@ -28,6 +29,10 @@ async def healthz() -> dict[str, str]:
 
 @router.get("/readyz", summary="Readiness probe (dependencies)")
 async def readyz(request: Request) -> JSONResponse:
+    # Names the failing dependency, so it is an ops surface: Bearer-gated when
+    # OPS_TOKEN is configured (required in production), open on the
+    # 127.0.0.1-bound dev stack. /healthz stays public — it leaks nothing.
+    require_ops_access(request)
     checks: dict[str, str] = {}
     ok = True
 
@@ -76,11 +81,6 @@ async def readyz(request: Request) -> JSONResponse:
 
 @router.get("/", summary="Service index", include_in_schema=False)
 async def index() -> dict[str, str]:
-    return {
-        "service": "smart-file-handler",
-        "docs": "/docs",
-        "openapi": "/openapi.json",
-        "health": "/healthz",
-        "ready": "/readyz",
-        "metrics": "/metrics",
-    }
+    # Minimal on purpose: the old body advertised /docs, /openapi.json and
+    # /metrics — a free map of the service for anyone who curls the root.
+    return {"service": "smart-file-handler", "status": "ok"}

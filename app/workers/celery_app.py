@@ -18,8 +18,13 @@ import asyncio
 
 from celery import Celery
 from celery.signals import worker_process_init
+from prometheus_client import start_http_server
 
 from app.core.config import get_settings
+from app.core.logging import configure_logging, get_logger
+from app.core.tracing import configure_tracing, instrument_celery
+
+logger = get_logger(__name__)
 
 
 def make_celery_app() -> Celery:
@@ -70,7 +75,29 @@ celery_app = make_celery_app()
 
 
 @worker_process_init.connect
-def _warm_models(**_kwargs: object) -> None:
+def _worker_boot(**_kwargs: object) -> None:
+    """Per-child worker boot: tracing, metrics endpoint, ML warmup.
+
+    Runs ONCE per forked worker process (Celery signal), never in the parent.
+    The metrics server binds a fixed port, which matches the compose command's
+    `--concurrency=1`; a second child logs a warning instead of crashing.
+    """
+    settings = get_settings()
+    configure_logging(level=settings.LOG_LEVEL, log_format=settings.LOG_FORMAT)
+    provider = configure_tracing(settings, "smart-file-handler-worker")
+    instrument_celery(provider)
+    try:
+        start_http_server(settings.WORKER_METRICS_PORT, addr="0.0.0.0")
+    except OSError as exc:
+        logger.warning(
+            "worker_metrics_port_unavailable",
+            port=settings.WORKER_METRICS_PORT,
+            error=str(exc)[:200],
+        )
+    _warm_models()
+
+
+def _warm_models() -> None:
     """Load ML models ONCE per worker process (pipelines/models_registry).
     Stub mode: a logged no-op. Real mode: CLIP weights land in memory here,
     not on the first task."""

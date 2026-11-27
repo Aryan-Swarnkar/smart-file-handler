@@ -37,9 +37,6 @@ logger = get_logger(__name__)
 # bucket is provably full again within 60s and the key is dead weight after.
 _BUCKET_TTL_MS = 120_000
 
-# One request costs one token.
-_COST = 1
-
 # Refill + spend + persist in ONE Redis call. KEYS[1] = bucket key;
 # ARGV: capacity, refill_per_sec, now_ms, ttl_ms. Returns
 # {allowed(0|1), remaining_tokens(floor), retry_after_ms}.

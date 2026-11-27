@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: smart-file-handler
+    orgId: 1
+    folder: smart-file-handler
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

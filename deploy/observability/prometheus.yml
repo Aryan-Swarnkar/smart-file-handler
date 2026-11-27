@@ -1,0 +1,36 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # API: request latency/counters, in-flight, DB pool, rate limiting, quota.
+  # `/metrics` is bearer-gated when OPS_TOKEN is set. This file is the DEV
+  # config (token unset). A production scrape adds:
+  #   authorization:
+  #     credentials_file: /etc/prometheus/ops_token
+  - job_name: api
+    static_configs:
+      - targets: ["api:8000"]
+
+  # Relay: outbox lag/count and Celery queue depth (the only process that
+  # owns both the outbox loop and a broker connection).
+  - job_name: relay
+    static_configs:
+      - targets: ["relay:9102"]
+
+  # Worker: task duration and terminal failures.
+  - job_name: worker
+    static_configs:
+      - targets: ["worker:9101"]
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  - job_name: redis
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]

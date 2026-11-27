@@ -30,11 +30,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# 1 MiB read chunks: SHA-256 streaming + memory ceiling independent of the
-# 25 MB object size (and of any future size bump).
-READ_CHUNK_BYTES = 1024 * 1024
-
-
 # SigV4 everywhere: presigned v4 URLs sign only the host header, so client
 # Content-Type (which browsers set freely) can't invalidate the signature.
 # SeaweedFS, real S3, and Cloudflare R2 all support v4; v2 is deprecated.

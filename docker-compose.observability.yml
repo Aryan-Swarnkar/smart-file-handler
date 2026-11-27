@@ -1,0 +1,121 @@
+# Observability overlay (Phase 11). Started ON DEMAND, never by default:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+#
+# Memory: ~1.1-1.3 GB total on this stack (Prometheus 256m, Grafana 256m,
+# Jaeger 256m, exporters 64m each, cAdvisor 128m). Do not run it alongside
+# Locust on the 16 GB host.
+#
+# Grafana is AGPL-3.0 and runs as a SEPARATE container (free/legal rule,
+# MIGRATION_PLAN.md §7). Nothing links Grafana code into the app image.
+services:
+  api:
+    environment:
+      OTEL_ENABLED: "1"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+
+  worker:
+    ports:
+      - "127.0.0.1:9101:9101"
+    environment:
+      OTEL_ENABLED: "1"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+
+  relay:
+    ports:
+      - "127.0.0.1:9102:9102"
+    environment:
+      OTEL_ENABLED: "1"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    mem_limit: 256m
+    depends_on:
+      - api
+
+  grafana:
+    # AGPL-3.0 (separately-run container, ledger §7).
+    image: grafana/grafana:11.3.0
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    mem_limit: 256m
+    depends_on:
+      - prometheus
+
+  jaeger:
+    # All-in-one: collector + in-memory store + UI. OTLP/HTTP on 4318 is the
+    # exporter the API/relay/worker use (no gRPC wheel in the images).
+    image: jaegertracing/all-in-one:1.60
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "127.0.0.1:16686:16686" # UI
+      - "127.0.0.1:4318:4318" # OTLP/HTTP
+    mem_limit: 256m
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_NAME: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-smart_file_handler}?sslmode=disable
+    ports:
+      - "127.0.0.1:9187:9187"
+    mem_limit: 64m
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.66.0
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    ports:
+      - "127.0.0.1:9121:9121"
+    mem_limit: 64m
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  cadvisor:
+    # Container CPU/memory. Best-effort on Docker Desktop for Windows: the
+    # cgroup paths differ from Linux, so the container-* panels may be empty.
+    # On a Linux host (the Phase 13 production target) it is fully functional.
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    restart: unless-stopped
+    privileged: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    mem_limit: 128m
+
+volumes:
+  prometheus_data:
+  grafana_data:

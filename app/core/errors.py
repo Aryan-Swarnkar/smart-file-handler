@@ -84,15 +84,28 @@ class RateLimitedError(AppError):
     message = "Too many requests. Try again later."
 
 
-class ServiceUnavailableError(AppError):
-    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-    code = "service_unavailable"
-    message = "A dependency is unavailable."
+class PayloadTooLargeError(AppError):
+    status_code = status.HTTP_413_CONTENT_TOO_LARGE
+    code = "payload_too_large"
+    message = "Request body is too large."
 
 
-def _envelope(
+_HTTP_ERROR_CODES: dict[int, str] = {
+    status.HTTP_400_BAD_REQUEST: "bad_request",
+    status.HTTP_401_UNAUTHORIZED: "unauthorized",
+    status.HTTP_403_FORBIDDEN: "forbidden",
+    status.HTTP_404_NOT_FOUND: "not_found",
+    status.HTTP_405_METHOD_NOT_ALLOWED: "method_not_allowed",
+    status.HTTP_413_CONTENT_TOO_LARGE: "payload_too_large",
+    status.HTTP_422_UNPROCESSABLE_CONTENT: "validation_error",
+    status.HTTP_429_TOO_MANY_REQUESTS: "rate_limited",
+}
+
+
+def error_envelope(
     code: str, message: str, details: Any = None
 ) -> dict[str, Any]:
+    """One JSON envelope for every error exit (handlers AND middlewares)."""
     payload: dict[str, Any] = {
         "error": {"code": code, "message": message},
         "request_id": request_id_var.get(),
@@ -107,7 +120,7 @@ def install_error_handlers(app: FastAPI) -> None:
     async def handle_app_error(_: Request, exc: AppError) -> JSONResponse:
         return JSONResponse(
             status_code=exc.status_code,
-            content=_envelope(exc.code, exc.message, exc.details),
+            content=error_envelope(exc.code, exc.message, exc.details),
             headers=exc.headers,
         )
 
@@ -115,13 +128,16 @@ def install_error_handlers(app: FastAPI) -> None:
     async def handle_http_exception(
         _: Request, exc: StarletteHTTPException
     ) -> JSONResponse:
-        # Map framework-raised HTTPException into the same envelope.
+        # Map framework-raised HTTPException into the same envelope. The code
+        # is derived from the status so a 404/405/413 means the same thing
+        # whichever layer raised it (Phase 11: one error shape everywhere).
+        code = _HTTP_ERROR_CODES.get(exc.status_code, "http_error")
         message = (
             exc.detail if isinstance(exc.detail, str) else "Request failed."
         )
         return JSONResponse(
             status_code=exc.status_code,
-            content=_envelope("http_error", message),
+            content=error_envelope(code, message),
             headers=getattr(exc, "headers", None),
         )
 
@@ -131,7 +147,7 @@ def install_error_handlers(app: FastAPI) -> None:
     ) -> JSONResponse:
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            content=_envelope(
+            content=error_envelope(
                 "validation_error",
                 "Invalid request payload.",
                 details=jsonable_encoder(exc.errors()),
@@ -144,5 +160,5 @@ def install_error_handlers(app: FastAPI) -> None:
         logger.exception("unhandled_exception", error=str(exc))
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content=_envelope("internal_error", "Internal server error."),
+            content=error_envelope("internal_error", "Internal server error."),
         )

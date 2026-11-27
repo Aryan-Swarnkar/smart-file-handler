@@ -53,6 +53,8 @@ dev = [
     "ruff>=0.6",
     "mypy>=1.11",
     "types-aioboto3>=13.2",
+    # Phase 12 load generation (MIT, ledgered in MIGRATION_PLAN.md).
+    "locust>=2.32",
 ]
 # Manual real-model run ONLY (Phase 7 checkpoint): torch + open_clip never go
 # into the container image — `uv sync --group ml` on the host, with the full

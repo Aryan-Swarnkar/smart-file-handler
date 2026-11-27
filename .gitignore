@@ -28,5 +28,10 @@ web/node_modules/
 web/dist/
 web/.vite/
 
-# Phase 2 wipe safety artifacts (pg_dump + preserved auth rows) — local only
+# Phase 2 wipe safety artifacts (pg_dump + preserved auth rows) - local only
 backups/
+
+# Phase 12 load-test artifacts (regenerable; the manifest holds live link
+# tokens and the throwaway password hash)
+loadtest/.seed-*.json
+loadtest/results/

@@ -1,0 +1,157 @@
+name: CI
+
+# Phase 13. Two jobs, both blocking:
+#   quality - lint, types, the full suite twice (flake catch), migration
+#             round-trip and drift check against REAL Postgres/Redis/S3.
+#   images  - both runtime stages of the Dockerfile build from the lockfile.
+# Deployment is deliberately absent (the spec's VPS/TLS step is out of scope).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # A newer push to the same ref cancels the older run: the full suite is
+  # ~10 minutes and only the tip matters.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Same values as .env.example / tests/conftest.py defaults. Tests connect
+  # through 127.0.0.1 on purpose: `localhost` resolves to ::1 first on some
+  # runners and every fresh connection would pay an IPv6 fallback.
+  DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5433/smart_file_handler
+  REDIS_URL: redis://127.0.0.1:6379/15
+  # Alembic imports app.core.config, which requires SECRET_KEY even for a
+  # migration; this is the same test-only literal tests/conftest.py uses.
+  SECRET_KEY: unit-test-only-secret-key-0123456789abcdef0123456789abcdef
+  S3_ENDPOINT_URL: http://127.0.0.1:9000
+  S3_BUCKET: smart-file-handler
+  S3_ACCESS_KEY_ID: minioadmin
+  S3_SECRET_ACCESS_KEY: minioadmin
+  ENV: test
+  LOG_FORMAT: json
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    # The suite is ~15 min on the 16-thread dev host and it runs twice, on a
+    # 2-core runner, with real argon2 hashing and real containers. 45 min was
+    # the optimistic number; 90 leaves room for a slow runner instead of
+    # failing the phase on a timeout that says nothing about the code.
+    timeout-minutes: 90
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: smart_file_handler
+        ports:
+          # 5433 on the runner keeps the committed DATABASE_URL identical to
+          # the dev compose stack, so no CI-only branch exists in the code.
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d smart_file_handler"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.26"
+          enable-cache: true
+
+      - name: Install Python + locked dependencies
+        run: uv sync --frozen
+
+      - name: Start SeaweedFS (S3 API)
+        # Service containers cannot override the image command, so the S3
+        # gateway is a plain docker run with the repo's identity file.
+        run: |
+          docker run -d --name s3 \
+            -p 127.0.0.1:9000:8333 \
+            -v "$PWD/deploy/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro" \
+            chrislusf/seaweedfs:3.99 \
+            server -dir=/data -ip.bind=0.0.0.0 -s3 -s3.port=8333 \
+            -s3.config=/etc/seaweedfs/s3.json
+          # Readiness = "the port answers HTTP", not "it answers 200": the S3
+          # API answers an unauthenticated GET / with 403, so `curl -f` would
+          # loop until the timeout on a perfectly healthy server.
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/ || true)
+            if [ -n "$code" ] && [ "$code" != "000" ]; then
+              echo "SeaweedFS S3 API is up (HTTP $code)"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "SeaweedFS did not start" >&2
+          docker logs s3 >&2
+          exit 1
+
+      - name: Migrate to head
+        run: uv run alembic upgrade head
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Types
+        run: uv run mypy app
+
+      - name: Test suite (run 1)
+        run: uv run pytest
+
+      - name: Test suite (run 2 - flake catch)
+        run: uv run pytest
+
+      - name: Migration round-trip + drift check
+        # downgrade base -> upgrade head proves every migration is reversible
+        # and re-appliable on a database the tests have already written to.
+        run: |
+          uv run alembic downgrade base
+          uv run alembic upgrade head
+          uv run alembic check
+
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: quality
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build api image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: api
+          push: false
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: Build worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: worker
+          push: false
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,mode=max,scope=worker

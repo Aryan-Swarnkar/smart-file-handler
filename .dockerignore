@@ -1,0 +1,24 @@
+# Keep the build context to what the Dockerfile actually copies (pyproject,
+# uv.lock, app/). Without this every build ships .venv, web/node_modules and
+# load-test results to the daemon - gigabytes of I/O for files that are never
+# read, which is most of the CI image-build time.
+.git
+.github
+.venv
+__pycache__
+*.py[oc]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+.env
+.env.*
+backups
+docs
+loadtest
+models-cache
+storage
+tests
+web
+*.md

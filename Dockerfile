@@ -30,6 +30,7 @@ EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-server-header"]
 
 FROM runtime-common AS worker
-# Placeholder until the Celery worker lands (Phase 6): the container must boot
-# and stay up so compose health is testable in Phase 1.
-CMD ["python", "-c", "import time; print('worker placeholder (Celery arrives Phase 6)'); time.sleep(2**31)"]
+# The image is runnable on its own, not only through compose: the same command
+# compose passes explicitly. Concurrency 1 is the spec's ML-worker setting; the
+# real model runs in one process and must not be duplicated per core.
+CMD ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "--loglevel=INFO", "--concurrency=1"]

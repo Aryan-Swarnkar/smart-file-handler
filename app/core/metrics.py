@@ -66,6 +66,14 @@ QUOTA_REJECTIONS = Counter(
     "sfh_quota_rejections_total",
     "Uploads refused because the owner's storage quota was exhausted.",
 )
+REQUESTS_SHED = Counter(
+    "sfh_requests_shed_total",
+    "Requests answered 503 by admission control because the process was full.",
+)
+DB_POOL_TIMEOUTS = Counter(
+    "sfh_db_pool_timeouts_total",
+    "Requests that could not get a pooled DB connection before the wait timeout.",
+)
 
 OUTBOX_OLDEST_UNPUBLISHED_AGE = Gauge(
     "sfh_outbox_oldest_unpublished_age_seconds",

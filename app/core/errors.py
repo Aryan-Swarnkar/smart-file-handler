@@ -13,10 +13,13 @@ from typing import Any
 from fastapi import FastAPI, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse
 
+from app.core.config import get_settings
 from app.core.logging import get_logger, request_id_var
+from app.core.metrics import DB_POOL_TIMEOUTS
 
 logger = get_logger(__name__)
 
@@ -152,6 +155,27 @@ def install_error_handlers(app: FastAPI) -> None:
                 "Invalid request payload.",
                 details=jsonable_encoder(exc.errors()),
             ),
+        )
+
+    @app.exception_handler(PoolTimeoutError)
+    async def handle_pool_timeout(_: Request, exc: PoolTimeoutError) -> JSONResponse:
+        """SQL pool exhausted -> 503, not 500.
+
+        A pool timeout is the DB equivalent of admission control: the request
+        never reached PostgreSQL. Answering 500 would call it a bug and invite
+        an immediate retry storm; 503 + Retry-After is the truth - try again.
+        """
+        DB_POOL_TIMEOUTS.inc()
+        retry_after = get_settings().ADMISSION_RETRY_AFTER_SECONDS
+        logger.warning("db_pool_timeout", error=str(exc)[:200])
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content=error_envelope(
+                "server_busy",
+                "The server is busy. Please retry shortly.",
+                {"retry_after_seconds": retry_after},
+            ),
+            headers={"Retry-After": str(retry_after)},
         )
 
     @app.exception_handler(Exception)

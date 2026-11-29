@@ -35,7 +35,21 @@ logger = get_logger(__name__)
 # SeaweedFS, real S3, and Cloudflare R2 all support v4; v2 is deprecated.
 # AioConfig subclasses botocore.Config — same kwargs, plus aiohttp connector
 # options. Passing a botocore Config *object* would land in connector_args.
-_S3_CONFIG = AioConfig(signature_version="s3v4")
+#
+# Timeouts and retries are explicit (Phase 12): botocore's defaults (60 s
+# connect, 60 s read, 5 attempts) would pin a request and its DB connection for
+# minutes when object storage stalls. Three attempts with a 5 s connect / 30 s
+# read ceiling fail fast and let the caller answer 503 (retryable) instead of
+# hanging. `standard` retry mode backs off on 5xx and throttling only.
+_S3_CONFIG = AioConfig(
+    signature_version="s3v4",
+    connect_timeout=get_settings().S3_CONNECT_TIMEOUT,
+    read_timeout=get_settings().S3_READ_TIMEOUT,
+    retries={
+        "max_attempts": get_settings().S3_MAX_ATTEMPTS,
+        "mode": "standard",
+    },
+)
 
 
 class StorageService:

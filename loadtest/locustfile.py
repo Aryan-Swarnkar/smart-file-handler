@@ -89,18 +89,61 @@ class _SeededUser(HttpUser):
         ]
         self.link_tokens: list[str] = [link["token"] for link in manifest["links"]]
         self.password: str = manifest["password"]
+        self._refresh_token = ""
+        self._token_deadline = 0.0
+        self._login()
 
+    def _apply_tokens(self, payload: dict[str, Any]) -> None:
+        self.client.headers["Authorization"] = f"Bearer {payload['access_token']}"
+        self._refresh_token = payload["refresh_token"]
+        # Refresh a minute before expiry: a 24-minute run (and a 2-hour soak)
+        # outlives the 15-minute access token, and the first version of this
+        # file logged in exactly once - 55k requests died on 401 after minute
+        # 15. Renewal is part of the workload now, as it is in a real client.
+        self._token_deadline = time.time() + max(30, int(payload["expires_in"]) - 60)
+
+    def _login(self) -> bool:
+        for attempt in range(4):
+            with self.client.post(
+                "/auth/login",
+                json={"email": self.email, "password": self.password},
+                name="POST /auth/login",
+                catch_response=True,
+            ) as resp:
+                if resp.status_code == 200:
+                    self._apply_tokens(resp.json())
+                    return True
+                if resp.status_code == 429 and attempt < 3:
+                    # The limiter is working; not an API failure. The load
+                    # stack raises the per-IP auth knob because every virtual
+                    # user shares one address, but a stray bucket is waited out.
+                    resp.success()
+                    time.sleep(float(resp.headers.get("Retry-After", "2")))
+                    continue
+                resp.failure(f"login {resp.status_code}: {resp.text[:200]}")
+                return False
+        return False
+
+    def _ensure_token(self) -> bool:
+        """Refresh before expiry (rotating the refresh token), else re-login."""
+        if time.time() < self._token_deadline:
+            return True
+        if not self._refresh_token:
+            # on_start's login failed (e.g. the API was shedding): there is
+            # nothing to refresh, so try a full login again instead of sending
+            # an empty token and recording a 422 as an API error.
+            return self._login()
         with self.client.post(
-            "/auth/login",
-            json={"email": self.email, "password": self.password},
-            name="POST /auth/login",
+            "/auth/refresh",
+            json={"refresh_token": self._refresh_token},
+            name="POST /auth/refresh",
             catch_response=True,
         ) as resp:
-            if resp.status_code != 200:
-                resp.failure(f"login {resp.status_code}: {resp.text[:200]}")
-                return
-            token = resp.json()["access_token"]
-        self.client.headers["Authorization"] = f"Bearer {token}"
+            if resp.status_code == 200:
+                self._apply_tokens(resp.json())
+                return True
+            resp.failure(f"refresh {resp.status_code}: {resp.text[:200]}")
+        return self._login()
 
     def pick_folder(self) -> str:
         return random.choice([self.root, *self.folders])
@@ -119,6 +162,8 @@ class BrowserUser(_SeededUser):
 
     @task(8)
     def browse_folders(self) -> None:
+        if not self._ensure_token():
+            return
         folder = self.pick_folder()
         with self.client.get(
             f"/folders/{folder}/children",
@@ -131,6 +176,8 @@ class BrowserUser(_SeededUser):
 
     @task(10)
     def list_files(self) -> None:
+        if not self._ensure_token():
+            return
         params: dict[str, Any] = {"limit": 20}
         roll = random.random()
         if roll < 0.15:
@@ -147,6 +194,8 @@ class BrowserUser(_SeededUser):
 
     @task(6)
     def open_file(self) -> None:
+        if not self._ensure_token():
+            return
         fid = self.pick_file()
         with self.client.get(
             f"/files/{fid}", name="GET /files/{id}", catch_response=True
@@ -156,6 +205,8 @@ class BrowserUser(_SeededUser):
 
     @task(3)
     def file_url(self) -> None:
+        if not self._ensure_token():
+            return
         fid = self.pick_file()
         with self.client.get(
             f"/files/{fid}/url",
@@ -168,6 +219,8 @@ class BrowserUser(_SeededUser):
 
     @task(5)
     def search(self) -> None:
+        if not self._ensure_token():
+            return
         # Full-text (english stemmed) and fuzzy/trigram paths are different
         # indexes; hit both.
         term = random.choice(
@@ -186,6 +239,8 @@ class BrowserUser(_SeededUser):
 
     @task(2)
     def shared_with_me(self) -> None:
+        if not self._ensure_token():
+            return
         with self.client.get(
             "/shared-with-me",
             params={"limit": 20},
@@ -205,6 +260,8 @@ class UploaderUser(_SeededUser):
 
     @task
     def upload(self) -> None:
+        if not self._ensure_token():
+            return
         size = random.randint(4_096, 65_536)
         # Unique bytes every time: the integrity sha256 is real work, and no
         # two uploads may collide on content.
@@ -285,6 +342,8 @@ class SharerUser(_SeededUser):
 
     @task(4)
     def grant_and_revoke(self) -> None:
+        if not self._ensure_token():
+            return
         folder = random.choice(self.folders)
         with self.client.post(
             f"/folders/{folder}/grants",
@@ -303,6 +362,8 @@ class SharerUser(_SeededUser):
 
     @task(3)
     def link_round_trip(self) -> None:
+        if not self._ensure_token():
+            return
         fid = self.pick_file()
         with self.client.post(
             f"/files/{fid}/links",

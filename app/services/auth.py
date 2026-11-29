@@ -25,11 +25,11 @@ from app.repositories.users import UserRepository
 from app.services.audit_service import AuditService
 from app.services.security import (
     create_access_token,
-    dummy_verify,
-    hash_password,
+    dummy_verify_async,
+    hash_password_async,
     hash_refresh_token,
     new_refresh_token,
-    verify_password,
+    verify_password_async,
 )
 
 logger = get_logger(__name__)
@@ -71,13 +71,17 @@ class AuthService:
         existing = await self._users.get_by_email(email)
         if existing is not None:
             raise ConflictError("This email is already registered.", code="email_taken")
+        # Release the pooled connection BEFORE hashing (see login()): the hash
+        # is 64 MiB and ~100 ms of CPU, and a connection held while waiting on
+        # the argon2 bulkhead is a connection every other request cannot use.
+        await self._session.commit()
         try:
             # ONE transaction: account + its root folder. Spec PHASE 3 — a
             # registered user never browses a rootless drive; if the folder
             # insert fails the user insert rolls back with it.
             user = await self._users.create(
                 email,
-                hash_password(password),
+                await hash_password_async(password),
                 storage_quota_bytes=get_settings().default_storage_quota_bytes,
             )
             await self._folders.create(user.id, ROOT_FOLDER_NAME, parent_id=None)
@@ -97,12 +101,19 @@ class AuthService:
     ) -> LoginResult:
         email = _normalize_email(email_raw)
         user = await self._users.get_by_email(email)
+        # End the read transaction now. argon2 is the slowest thing in this
+        # method and it runs on a bounded thread pool, so under a login burst
+        # the caller waits for a hash slot; holding a pooled DB connection for
+        # that wait let 1 000 queued logins drain the pool and 500 every other
+        # endpoint. expire_on_commit=False keeps `user` loaded, so the verify
+        # and the token write below need no second SELECT.
+        await self._session.commit()
         if user is None:
             # Burn the same argon2 cost as a real verify BEFORE failing, so
             # timing cannot distinguish "unknown email" from "wrong password".
-            dummy_verify()
+            await dummy_verify_async()
             raise UnauthorizedError(INVALID_LOGIN_MESSAGE, code="invalid_credentials")
-        if not verify_password(user.password_hash, password):
+        if not await verify_password_async(user.password_hash, password):
             raise UnauthorizedError(INVALID_LOGIN_MESSAGE, code="invalid_credentials")
 
         raw_refresh, refresh_hash = new_refresh_token()

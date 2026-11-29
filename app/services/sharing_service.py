@@ -61,7 +61,7 @@ from app.repositories.share_links import LinkPage, ShareLinkRepository
 from app.repositories.users import UserRepository
 from app.services.access_service import AccessRole, AccessService
 from app.services.audit_service import AuditService
-from app.services.security import hash_password, new_share_token
+from app.services.security import hash_password_async, new_share_token
 
 logger = get_logger(__name__)
 
@@ -378,7 +378,7 @@ class SharingService:
             token_hash=token_hash,
             folder_id=folder_id,
             file_id=file_id,
-            password_hash=hash_password(password) if password else None,
+            password_hash=await hash_password_async(password) if password else None,
             expires_at=expires_at,
             allow_download=allow_download,
         )

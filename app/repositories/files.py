@@ -149,6 +149,24 @@ class FileRepository:
     async def get_by_id(self, file_id: uuid.UUID) -> File | None:
         return await self._session.get(File, file_id)
 
+    async def count_pending_uploads(self, user_id: uuid.UUID) -> int:
+        """Unfinished uploads the user's account is currently holding.
+
+        Every pending_upload row reserves quota and a pipeline slot until it is
+        completed or reaped, so the count is the account's outstanding upload
+        debt. A soft cap on top of it keeps one client from parking thousands
+        of reservations (the sweeper still reaps them, but 15 minutes later).
+        """
+        stmt = (
+            select(func.count())
+            .select_from(File)
+            .where(
+                File.user_id == user_id,
+                File.status == FileStatus.PENDING_UPLOAD,
+            )
+        )
+        return int((await self._session.execute(stmt)).scalar_one())
+
     async def list_page(
         self,
         *,

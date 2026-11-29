@@ -172,6 +172,23 @@ class FileService:
                 "Folder is in the trash (restore it first).", code="trashed"
             )
 
+        # Backpressure before the quota race: an account that already holds the
+        # maximum number of unfinished uploads is told to finish or wait for
+        # the reaper, instead of parking more reservations. Soft check - two
+        # simultaneous inits can land one row over the cap, which the sweeper
+        # corrects; a hard invariant would need a counter column.
+        pending = await self._files.count_pending_uploads(owner_id)
+        if pending >= settings.MAX_PENDING_UPLOADS_PER_USER:
+            raise ConflictError(
+                "Too many uploads are already in progress. "
+                "Finish or cancel them before starting more.",
+                code="too_many_pending_uploads",
+                details={
+                    "pending": pending,
+                    "limit": settings.MAX_PENDING_UPLOADS_PER_USER,
+                },
+            )
+
         # One conditional UPDATE: the race for the last free bytes is decided
         # atomically inside PG. No row updated → over quota → 409.
         if not await self._quota.reserve(owner_id, size):

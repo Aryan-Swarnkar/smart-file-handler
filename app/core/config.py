@@ -66,6 +66,11 @@ class Settings(BaseSettings):
     LOGIN_RATELIMIT_PER_MINUTE: int = 10
     REGISTER_RATELIMIT_PER_MINUTE: int = 5
     REFRESH_RATELIMIT_PER_MINUTE: int = 30
+    # Phase 12: argon2 is CPU- and memory-heavy (64 MiB per hash). Hashing runs
+    # in a worker thread; this caps how many run at once, so the process never
+    # allocates more than ARGON2_CONCURRENCY * 64 MiB of hash state and the
+    # event loop keeps serving requests during a login burst.
+    ARGON2_CONCURRENCY: int = 4
     # Phase 8: share-by-email can reveal whether an account exists (see
     # docs/SECURITY.md) - throttled per sha256(email)+IP.
     SHARE_EMAIL_RATELIMIT_PER_MINUTE: int = 20
@@ -93,6 +98,25 @@ class Settings(BaseSettings):
     DATABASE_URL: str
     REDIS_URL: str = "redis://localhost:6379/0"
 
+    # --- database guardrails (Phase 12) ---------------------------------------
+    # The pool is the API's hard ceiling on concurrent SQL: 10 warm + 20 burst
+    # per process. `pool_timeout` bounds how long a request waits for a slot, so
+    # pool exhaustion becomes a fast 503 instead of an unbounded queue. 2 s is
+    # measured, not guessed: at 1 000 users a 10 s wait let requests pile up for
+    # ten seconds each, which is exactly the latency the admission cap exists to
+    # remove. No healthy request waits 2 s for a local connection.
+    # `statement_timeout` is enforced by PostgreSQL itself: a query that runs
+    # past it is cancelled server-side and the connection returns to the pool
+    # clean, which a client-side timeout cannot guarantee.
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 20
+    DB_POOL_TIMEOUT_SECONDS: float = 2.0
+    DB_POOL_RECYCLE_SECONDS: int = 1800
+    DB_STATEMENT_TIMEOUT_MS: int = 30_000
+    # LIFO reuses the hottest connection first and lets idle ones age out
+    # naturally; FIFO keeps a cold connection at the head of the queue forever.
+    DB_POOL_USE_LIFO: bool = True
+
     # --- object storage (validated for real use in P3) ------------------------
     # S3_ENDPOINT_URL: where THIS app talks to S3 (inside the network).
     # S3_PUBLIC_ENDPOINT_URL: where UPLOAD CLIENTS must reach S3 — presigned
@@ -106,6 +130,13 @@ class Settings(BaseSettings):
     S3_ACCESS_KEY_ID: str | None = None
     S3_SECRET_ACCESS_KEY: str | None = None
     PRESIGNED_URL_EXPIRE_SECONDS: int = 900
+    # Every S3 call is network I/O inside an async worker. botocore's defaults
+    # (60 s connect, 60 s read, 5 retries) would hold a request and a DB
+    # connection for minutes when object storage degrades. Bounded values turn
+    # a stalled store into a fast, retryable 503 instead.
+    S3_CONNECT_TIMEOUT: float = 5.0
+    S3_READ_TIMEOUT: float = 30.0
+    S3_MAX_ATTEMPTS: int = 3
 
     @property
     def s3_public_endpoint_url(self) -> str:
@@ -117,6 +148,11 @@ class Settings(BaseSettings):
     # past this stamp the upload is abandoned (the Phase 6 sweeper reaps the
     # row and releases the reservation).
     UPLOAD_TTL_SECONDS: int = 900
+    # Phase 12 backpressure: an account may hold this many unfinished uploads
+    # at once. Each pending row reserves quota and a pipeline slot until it
+    # completes or is reaped, so without a cap one client can park thousands of
+    # reservations and starve every other account for 15 minutes.
+    MAX_PENDING_UPLOADS_PER_USER: int = 50
     # The spec's 5-minute presigned GET on GET /files/{id} (separate from the
     # 15-min PUT window above).
     FILE_URL_EXPIRE_SECONDS: int = 300
@@ -195,6 +231,20 @@ class Settings(BaseSettings):
     # for every real body and small enough that a memory-exhaustion attempt is
     # refused before it is buffered.
     MAX_REQUEST_BODY_BYTES: int = 1024 * 1024
+    # Phase 12 admission control: the most requests one process will handle at
+    # once. Beyond it the API answers 503 + Retry-After in milliseconds instead
+    # of queueing work it cannot finish (the 1 000-user run answered some
+    # requests after 11 minutes). 0 disables the cap.
+    #
+    # Sized against measured throughput, not the DB pool. One process served
+    # ~50 req/s on the load-test host with the event loop pinned at 100 %, so an
+    # in-flight cap of 200 meant a 200-deep queue and ~4 s of self-inflicted
+    # latency for requests the process had already accepted. At the cap the
+    # queue is 64 deep, i.e. ~1 s of wait at that rate, and a burst of slow
+    # uploads still has room. Raise it only after measuring a higher per-process
+    # rate; the way to serve more users is another replica.
+    MAX_IN_FLIGHT_REQUESTS: int = 64
+    ADMISSION_RETRY_AFTER_SECONDS: int = 1
 
     # --- observability (Phase 11) ------------------------------------------------
     # Bearer token for the operational endpoints (/metrics and the detailed

@@ -437,3 +437,34 @@ async def test_delete_pending_releases_reservation(
     assert await QuotaRepository(db).used_bytes(owner_id) == 0
     listing = await client.get("/files", headers=headers)
     assert all(i["id"] != str(file_id) for i in listing.json()["items"])
+
+
+# --- backpressure: pending-upload cap -----------------------------------------------
+
+
+async def test_pending_upload_cap_returns_409(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One account may hold at most MAX_PENDING_UPLOADS_PER_USER reservations.
+
+    Without the cap, a client can init thousands of uploads, reserve quota for
+    all of them and leave the pipeline rows parked until the 15-minute TTL -
+    backpressure belongs on the way IN, not only in the sweeper.
+    """
+    monkeypatch.setenv("MAX_PENDING_UPLOADS_PER_USER", "2")
+    get_settings.cache_clear()
+
+    headers = await _login(client)
+    for index in range(2):
+        assert (await _init(client, headers, f"cap-{index}.bin", 10)).status_code == 201
+
+    refused = await _init(client, headers, "cap-over.bin", 10)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["code"] == "too_many_pending_uploads"
+    assert refused.json()["error"]["details"] == {"pending": 2, "limit": 2}
+
+    # Completing one upload frees a slot: the cap counts UNFINISHED rows.
+    first = await client.get("/files", headers=headers)
+    pending_id = first.json()["items"][0]["id"]
+    assert (await client.delete(f"/files/{pending_id}", headers=headers)).status_code == 204
+    assert (await _init(client, headers, "cap-again.bin", 10)).status_code == 201

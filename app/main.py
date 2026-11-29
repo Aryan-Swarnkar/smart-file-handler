@@ -25,6 +25,7 @@ from app.api.routers import (
     sharing,
     trash,
 )
+from app.core.admission import InFlightLimitMiddleware
 from app.core.config import Settings, get_settings
 from app.core.errors import install_error_handlers
 from app.core.logging import RequestIdMiddleware, configure_logging, get_logger
@@ -122,6 +123,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # stricter /s/ values win on the way out (both write http.response.start).
     app.add_middleware(SecurityHeadersMiddleware, hsts=settings.is_production)
     app.add_middleware(PublicLinkHeadersMiddleware)
+    # Admission control (Phase 12): a fast 503 when this process already holds
+    # MAX_IN_FLIGHT_REQUESTS. Inside RequestId so the shed response carries a
+    # request id, outside the application so the refused work costs ~nothing.
+    if settings.MAX_IN_FLIGHT_REQUESTS > 0:
+        app.add_middleware(
+            InFlightLimitMiddleware,
+            max_in_flight=settings.MAX_IN_FLIGHT_REQUESTS,
+            retry_after_seconds=settings.ADMISSION_RETRY_AFTER_SECONDS,
+        )
     # RequestId is added LAST so it is the OUTERMOST middleware: a request
     # rejected by one of the middlewares above it (the 413 fast path) still
     # gets a request id and a correlated log line.

@@ -16,8 +16,8 @@ the topic; a ✅ in the table means the file exists and links code.
 | H | Object storage (S3) | `H-object-storage.md` | ✅ P3 |
 | I | Redis & job queues | `I-redis-job-queues.md` | pending |
 | J | ML pipeline | `J-ml-pipeline.md` | pending |
-| K | Scalability & system design | `K-scalability.md` | pending |
-| L | Testing | `L-testing.md` | pending |
-| M | Observability & ops | `M-observability.md` | pending |
+| K | Scalability & system design | `K-scalability.md` | ✅ P12 |
+| L | Testing | `L-testing.md` | ✅ P13 |
+| M | Observability & ops | `M-observability.md` | ✅ P11 |
 | N | Deployment | `N-deployment.md` | pending |
 | O | Privacy & data lifecycle | `O-privacy.md` | ◐ P3 slice (ownership 404, hard delete) |

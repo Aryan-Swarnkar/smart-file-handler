@@ -1,19 +1,30 @@
 """Password hashing, JWT access tokens, refresh-token material.
 
-Pure functions only — no DB, no HTTP. Everything here is CPU-bound but short
-(argon2 ~0.1s, HMAC signing ~µs), so it is safe to call directly from async
-handlers; the heavyweight candidate (async worker offload) is noted in docs.
+Pure functions only — no DB, no HTTP.
+
+argon2 is CPU- and memory-heavy (64 MiB, 3 passes, ~100 ms) and is NOT safe to
+run on the event loop: 1 000 queued logins blocked every endpoint for minutes
+and allocated 64 MiB per in-flight hash (Phase 12 load test). The async
+wrappers below run it in a worker thread through a per-event-loop
+`CapacityLimiter`, so the loop stays responsive and concurrent hashes are
+bounded by `ARGON2_CONCURRENCY` (memory ceiling = that count * 64 MiB).
+
+The synchronous primitives stay public: they are the unit under test and the
+thread-pool body, never called from a handler.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
+from weakref import WeakKeyDictionary
 
 import jwt
+from anyio import CapacityLimiter, to_thread
 from argon2 import PasswordHasher
 from argon2.exceptions import Argon2Error, VerifyMismatchError
 
@@ -47,6 +58,39 @@ def verify_password(password_hash: str, password: str) -> bool:
 def dummy_verify() -> None:
     with contextlib.suppress(VerifyMismatchError):
         _password_hasher.verify(_DUMMY_HASH, "wrong-on-purpose")
+
+
+# One limiter per event loop. Tests create a fresh loop per test; a module-level
+# limiter would be bound to the first one and raise on the next.
+_limiters: WeakKeyDictionary[asyncio.AbstractEventLoop, CapacityLimiter] = (
+    WeakKeyDictionary()
+)
+
+
+def _limiter() -> CapacityLimiter:
+    loop = asyncio.get_running_loop()
+    limiter = _limiters.get(loop)
+    if limiter is None:
+        limiter = CapacityLimiter(get_settings().ARGON2_CONCURRENCY)
+        _limiters[loop] = limiter
+    return limiter
+
+
+async def hash_password_async(password: str) -> str:
+    """argon2 hash off the event loop, bounded by ARGON2_CONCURRENCY."""
+    return await to_thread.run_sync(hash_password, password, limiter=_limiter())
+
+
+async def verify_password_async(password_hash: str, password: str) -> bool:
+    """argon2 verify off the event loop, bounded by ARGON2_CONCURRENCY."""
+    return await to_thread.run_sync(
+        verify_password, password_hash, password, limiter=_limiter()
+    )
+
+
+async def dummy_verify_async() -> None:
+    """Enumeration-safe timing decoy, off the event loop and equally bounded."""
+    await to_thread.run_sync(dummy_verify, limiter=_limiter())
 
 
 def create_access_token(user_id: uuid.UUID) -> tuple[str, int]:

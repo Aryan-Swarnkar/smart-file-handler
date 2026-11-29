@@ -17,7 +17,7 @@
 
 param(
   [Parameter(Position = 0)]
-  [ValidateSet("help", "seed", "up", "down", "smoke", "load", "stress", "spike", "soak", "depth", "workers")]
+  [ValidateSet("help", "seed", "up", "down", "restart-api", "smoke", "load", "stress", "spike", "soak", "depth", "sweep", "workers", "authbench")]
   [string]$Action = "help",
 
   [ValidateSet("s", "m", "l")]
@@ -49,6 +49,10 @@ $EnvArgs = @(
   "-e", "S3_BUCKET=$LoadBucket",
   "-e", "S3_ENDPOINT_URL=http://s3:8333",
   "-e", "S3_PUBLIC_ENDPOINT_URL=http://127.0.0.1:9000",
+  # Every virtual user shares one source IP. The per-(email,IP) login bucket
+  # stays at its real 10/min, but the coarse per-IP bucket would cap logins at
+  # 2/s and the run would measure the limiter instead of the API.
+  "-e", "AUTH_IP_RATELIMIT_PER_MINUTE=100000",
   "-e", "ML_STUB=1",
   "-e", "OTEL_ENABLED=0",
   "-e", "CLAMAV_HOST=clamav"
@@ -100,6 +104,14 @@ switch ($Action) {
     break
   }
 
+  "restart-api" {
+    # Only the API: after a rebuild the worker/relay keep their queue state.
+    docker rm -f sfh-load-api 2>$null | Out-Null
+    docker compose run -d --name sfh-load-api -p "127.0.0.1:${ApiPort}:8000" @EnvArgs api | Out-Null
+    Wait-Ready
+    break
+  }
+
   { $_ -in "smoke", "load", "stress", "spike", "soak" } {
     $manifest = "loadtest/.seed-$Preset.json"
     if (-not (Test-Path $manifest)) { throw "missing $manifest - run: .\loadtest\run.ps1 seed -Preset $Preset" }
@@ -133,6 +145,21 @@ switch ($Action) {
     if (-not (Test-Path "loadtest/.seed-$Preset.json")) { throw "seed preset $Preset first" }
     $env:LOADTEST_MANIFEST = "loadtest/.seed-$Preset.json"
     uv run python loadtest/access_depth.py --host $Host_ --requests 300
+    break
+  }
+
+  "sweep" {
+    # Run once per preset (seed -Preset s|m|l first); the label is the preset.
+    if (-not (Test-Path "loadtest/.seed-$Preset.json")) { throw "seed preset $Preset first" }
+    $env:LOADTEST_MANIFEST = "loadtest/.seed-$Preset.json"
+    uv run python loadtest/size_sweep.py --host $Host_ --label $Preset.ToUpper() --requests 80
+    break
+  }
+
+  "authbench" {
+    if (-not (Test-Path "loadtest/.seed-$Preset.json")) { throw "seed preset $Preset first" }
+    $env:LOADTEST_MANIFEST = "loadtest/.seed-$Preset.json"
+    uv run python loadtest/auth_bench.py --host $Host_ --users 200 --concurrency 50
     break
   }
 

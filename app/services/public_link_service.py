@@ -43,7 +43,7 @@ from app.repositories.share_links import (
     ShareLinkRepository,
     decode_entry_cursor,
 )
-from app.services.security import verify_password
+from app.services.security import verify_password_async
 from app.services.sniffing import sanitize_filename
 from app.services.storage_service import StorageService
 
@@ -90,7 +90,8 @@ class PublicLinkService:
         if link.expires_at is not None and link.expires_at <= datetime.now(UTC):
             raise NotFoundError("Resource not found.")
         if link.password_hash is not None and (
-            not password or not verify_password(link.password_hash, password)
+            not password
+            or not await verify_password_async(link.password_hash, password)
         ):
             raise NotFoundError("Resource not found.")
         return link

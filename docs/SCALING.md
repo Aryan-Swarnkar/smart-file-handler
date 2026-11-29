@@ -2,6 +2,61 @@
 
 Plan-only documents. Nothing here is implemented unless the section says so.
 
+## Measured baseline (Phase 12 — implemented, see `loadtest/REPORT.md`)
+
+One API process on the load-test host (i5-12500H, 16 threads, Locust co-resident):
+
+| Quantity | Measured |
+|---|---|
+| Admitted throughput at saturation | ~49 req/s |
+| CPU per request | ~20 ms Python (one core ≈ 50 req/s) |
+| DB time per request | 0.1–7.4 ms — the database is not the bottleneck |
+| Admitted p50 / p95 | 0.9 s / 2.5 s at `MAX_IN_FLIGHT_REQUESTS=64` |
+| 1 000 active users ≈ 670 req/s → replicas | ~14 |
+| Worker throughput (stub ML) | 110 / 227 / 160 files-min at 1 / 2 / 4 workers |
+
+Consequences for the plan below:
+
+1. **Scale out, not up.** The API is stateless (no authz cache, no link cache,
+   presigned URLs signed locally, rate limits in Redis), so replicas add
+   linearly. The shared ceilings are PostgreSQL `max_connections` and Redis.
+2. **Each replica needs a pool.** 14 replicas × 30 connections = 420 > the
+   default `max_connections=100`. Either raise it and put PgBouncer in front
+   (transaction pooling is compatible: no session state is used outside the
+   advisory-locked transactions) or shrink the per-process pool.
+3. **Shedding is the overload policy.** `sfh_requests_shed_total` rising means
+   "add replicas", not "raise the cap"; a bigger cap only lengthens the queue.
+4. **The pipeline is not the first bottleneck** at this size; worker count can
+   stay at 1–2 until the outbox age metric says otherwise.
+
+## What breaks first at 10k / 100k / 1M
+
+"Users" below means **concurrently active** users on the measured mix (≈0.67
+req/s each), not registered accounts. The request rates are arithmetic on the
+measured ~49 req/s per process; the failure modes are the ones the Phase 12 run
+already exercised, moved up by orders of magnitude.
+
+| Tier | Offered | API replicas @49 rps | DB conns @30/replica | Breaks first | Fix, in order |
+|---|---:|---:|---:|---|---|
+| 10k | ~6 700 req/s | ~137 | ~4 100 | **PostgreSQL `max_connections`** (100 default) — before CPU, before disk | PgBouncer transaction pooling; per-replica pool 30 → 5; raise `max_connections` only behind the pooler; read replica for `GET /files` and `/search` |
+| 100k | ~67 000 req/s | ~1 370 | ~41 000 | **Redis** — one single-threaded instance serving both rate-limit buckets and the Celery broker | Split broker and limiter instances; Redis Cluster with buckets sharded by `hash(user_id)`; partition `outbox` by age and purge delivered rows aggressively; quota as an append-only ledger instead of a row update |
+| 1M | ~670 000 req/s | ~13 700 | ~410 000 | **The primary's write path** and the operational cost of 14k processes | Cell architecture (regional cells of ~100k users, each with its own PG/Redis/storage); tenant sharding on `user_id`; `audit_log` monthly partitions (already planned above); object-storage lifecycle rules |
+
+Three invariants make this a scale-out story rather than a rewrite:
+
+- **The API holds no state.** Authz and link validity are resolved per request
+  (AGENTS.md rule 7), presigned URLs are signed locally, rate limits live in
+  Redis. A replica can be added or killed at any time.
+- **The outbox is the only bridge.** Adding workers or splitting queues changes
+  throughput, not correctness; duplicate delivery is already a no-op.
+- **Backpressure already exists.** At every tier the first observable signal is
+  `sfh_requests_shed_total` and admitted p95, not a 500 storm. The response is
+  "add replicas", never "raise `MAX_IN_FLIGHT_REQUESTS`".
+
+The measured ceilings that move first at each step are therefore: connections
+(10k) → Redis throughput (100k) → single-primary writes (1M). None of them is
+the API process itself, which is why the plan is horizontal from the start.
+
 ## audit_log: monthly range partitions (planned, Phase 10)
 
 `audit_log` is append-only by construction (`AuditService` is the only writer and

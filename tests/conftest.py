@@ -29,9 +29,11 @@ os.environ.setdefault(
 # pytest runs (Redis data outlives the test process).
 # db 15 (not the dev stack's db 0): test keys stay isolated from dev traffic.
 os.environ.setdefault("REDIS_URL", "redis://127.0.0.1:6379/15")
-# Storage client endpoint (internal); presigned URLs keep using
-# S3_PUBLIC_ENDPOINT_URL from .env, which tests assert on ("localhost:9000").
+# Storage client endpoint (internal). The PUBLIC endpoint is pinned explicitly
+# too: without it, presigned URLs fall back to S3_ENDPOINT_URL and any test that
+# asserts on the signed host would silently depend on a developer's .env.
 os.environ.setdefault("S3_ENDPOINT_URL", "http://127.0.0.1:9000")
+os.environ.setdefault("S3_PUBLIC_ENDPOINT_URL", "http://127.0.0.1:9000")
 os.environ.setdefault(
     "RATELIMIT_NAMESPACE", f"rl-test-{os.urandom(4).hex()}"
 )

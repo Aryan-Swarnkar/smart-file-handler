@@ -5,7 +5,7 @@
 #   .\loadtest\run.ps1 down                        remove the load containers
 #   .\loadtest\run.ps1 smoke                      20 users, 45 s     (wiring check)
 #   .\loadtest\run.ps1 load                       1000 users, 24 min (ramp 5/s, 20 min hold)
-#   .\loadtest\run.ps1 stress                     step +200 users/2 min to 2000 (knee)
+#   .\loadtest\run.ps1 stress                     step +200 users/2 min to 1200 (knee)
 #   .\loadtest\run.ps1 spike                      20 -> 1000 -> 20, 2.5 min
 #   .\loadtest\run.ps1 soak                       200 users, 2 h
 #   .\loadtest\run.ps1 depth                      access-check latency at depth 1/5/10/20

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from collections.abc import AsyncGenerator
+from urllib.parse import urlsplit
 
 import pytest
 from httpx import AsyncClient, Response
@@ -104,7 +105,16 @@ async def test_init_creates_row_and_presigns(client: AsyncClient, db: AsyncSessi
     body = resp.json()
     assert uuid.UUID(body["file_id"])
     assert body["expires_in"] == get_settings().PRESIGNED_URL_EXPIRE_SECONDS
-    assert "localhost:9000" in body["upload_url"]
+    # The signed host must be the one a client can reach: S3_PUBLIC_ENDPOINT_URL
+    # when set, otherwise S3_ENDPOINT_URL. Deriving it from settings is what
+    # makes this pass both on a dev machine (.env -> localhost:9000) and in CI
+    # (127.0.0.1:9000, because `localhost` resolves to ::1 first on the runner).
+    settings = get_settings()
+    expected_host = urlsplit(
+        settings.S3_PUBLIC_ENDPOINT_URL or settings.S3_ENDPOINT_URL or ""
+    ).netloc
+    assert expected_host, "no S3 endpoint configured"
+    assert expected_host in body["upload_url"]
 
     row = await db.get(File, uuid.UUID(body["file_id"]))
     assert row is not None

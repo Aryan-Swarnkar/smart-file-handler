@@ -445,12 +445,18 @@ SHAPE = os.environ.get("LOADTEST_SHAPE", "").strip().lower()
 if SHAPE == "stress":
 
     class StressShape(LoadTestShape):
-        """+200 users every 2 min until 2 000. The knee is visible as the first
-        step whose p95 crosses 2 s or whose error rate crosses 1%."""
+        """+200 users every 2 min until 1 200. The knee is visible as the first
+        step whose p95 crosses 2 s or whose error rate crosses 1%.
+
+        Why 1 200 and not 2 000: one API process serves ~49 req/s and a user
+        generates ~0.5 req/s, so the knee is near 200-400 users and everything
+        above it is a shedding plateau. Phase 12 also measured that a single
+        Locust process is CPU-bound at ~1 000 users on this host - a 2 000-user
+        run would measure the generator, not the API."""
 
         step_users = 200
         step_seconds = 120
-        max_users = 2_000
+        max_users = 1_200
 
         def tick(self) -> tuple[int, int] | None:
             elapsed = self.get_run_time()

@@ -116,10 +116,40 @@ jobs:
         run: uv run mypy app
 
       - name: Test suite (run 1)
-        run: uv run pytest
+        # --tb=short + a JUnit artifact: the runner's log needs repo-admin
+        # rights to download, so the report is the only failure detail a
+        # contributor can actually read.
+        run: |
+          mkdir -p reports
+          uv run pytest -ra --tb=short --junitxml=reports/pytest-1.xml
 
       - name: Test suite (run 2 - flake catch)
-        run: uv run pytest
+        run: |
+          mkdir -p reports
+          uv run pytest -ra --tb=short --junitxml=reports/pytest-2.xml
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-reports
+          path: reports/
+          if-no-files-found: ignore
+
+      - name: Summarise test failures
+        # Annotations are public even when the raw job log is not, so a failing
+        # test name is visible to anyone who can see the repo.
+        if: failure()
+        run: |
+          uv run python - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          for path in sorted(glob.glob("reports/*.xml")):
+              for case in ET.parse(path).getroot().iter("testcase"):
+                  for bad in list(case.findall("failure")) + list(case.findall("error")):
+                      msg = (bad.get("message") or "failed").splitlines()[0][:400]
+                      where = case.get("file") or "tests"
+                      print(f"::error file={where}::FAILED {case.get('classname')}::{case.get('name')} - {msg}")
+          PY
 
       - name: Migration round-trip + drift check
         # downgrade base -> upgrade head proves every migration is reversible

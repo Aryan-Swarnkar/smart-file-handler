@@ -35,3 +35,5 @@ backups/
 # tokens and the throwaway password hash)
 loadtest/.seed-*.json
 loadtest/results/
+# pytest JUnit output (CI uploads it as an artifact; never committed)
+reports/

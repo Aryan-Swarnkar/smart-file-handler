@@ -203,6 +203,7 @@ committed; production refuses to start without a strong `SECRET_KEY` and an
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — module map and request flow
 - [`docs/SECURITY.md`](docs/SECURITY.md) — threat model and deliberate trade-offs
 - [`docs/SCALING.md`](docs/SCALING.md) — capacity model and 10k/100k/1M plan
+- [`docs/RUNBOOK.md`](docs/RUNBOOK.md) — what to do when something looks wrong
 - [`docs/WORKFLOW.md`](docs/WORKFLOW.md) — how the phases were built and tested
 - [`docs/adr/`](docs/adr/) — architecture decision records
 - [`PROGRESS.md`](PROGRESS.md) — what shipped in each phase, with evidence
@@ -214,3 +215,7 @@ by the worker only and is treated as a separately-run component; Grafana
 (AGPL-3.0) and ClamAV (GPL-2.0) run as separate containers. The full ledger,
 including the load-testing tool (Locust, MIT), is in `MIGRATION_PLAN.md` §7.
 No paid SaaS is required to run any part of this repository.
+
+The project itself is [MIT licensed](LICENSE).
+
+The project itself is [MIT licensed](LICENSE).

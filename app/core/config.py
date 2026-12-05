@@ -137,6 +137,12 @@ class Settings(BaseSettings):
     S3_CONNECT_TIMEOUT: float = 5.0
     S3_READ_TIMEOUT: float = 30.0
     S3_MAX_ATTEMPTS: int = 3
+    # A readiness probe must answer in probe time, not in S3-retry time. With
+    # the store stopped behind Docker's userland proxy the TCP connect succeeds
+    # and the request hangs, so /readyz took 23.5 s to say "s3: down" (measured).
+    # Each dependency check is bounded by this; the probe then names the failing
+    # dependency instead of timing out itself.
+    READINESS_CHECK_TIMEOUT_SECONDS: float = 2.0
 
     @property
     def s3_public_endpoint_url(self) -> str:

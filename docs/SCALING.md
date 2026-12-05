@@ -12,6 +12,9 @@ One API process on the load-test host (i5-12500H, 16 threads, Locust co-resident
 | CPU per request | ~20 ms Python (one core ≈ 50 req/s) |
 | DB time per request | 0.1–7.4 ms — the database is not the bottleneck |
 | Admitted p50 / p95 | 0.9 s / 2.5 s at `MAX_IN_FLIGHT_REQUESTS=64` |
+| Knee (first step that sheds) | **~200 concurrent users**: 62 req/s offered, 51 admitted, 19 % shed, admitted p95 2.3 s (Phase 13 stress run) |
+| Admitted ceiling under a 1 200-user step ramp | ~50 req/s, never higher; offered load above the knee becomes 503s, not queue |
+| Two-hour soak at the knee (200 users) | **24.7 → 22.5 admitted req/s**, 33.8 → 27.7 % shed, admitted p95 2.39 → 2.17 s, zero `500`s, memory flat (Phase 13 soak) |
 | 1 000 active users ≈ 670 req/s → replicas | ~14 |
 | Worker throughput (stub ML) | 110 / 227 / 160 files-min at 1 / 2 / 4 workers |
 
@@ -24,9 +27,16 @@ Consequences for the plan below:
    default `max_connections=100`. Either raise it and put PgBouncer in front
    (transaction pooling is compatible: no session state is used outside the
    advisory-locked transactions) or shrink the per-process pool.
-3. **Shedding is the overload policy.** `sfh_requests_shed_total` rising means
+3. **Keep the admission cap at or below the pool.** With `MAX_IN_FLIGHT_REQUESTS=64`
+   against `pool_size + max_overflow = 30`, ~20 of the 30 connections in use are
+   overflow slots, and QueuePool closes an overflow connection on checkin
+   whenever the core pool is full — the soak measured **~9.4 new database
+   connections per second** from that turnover. It is cheap (a few percent of DB
+   CPU) but it is also free to avoid: either size the pool to the cap or lower
+   the cap to the pool. Rule of thumb: `MAX_IN_FLIGHT_REQUESTS ≤ pool_size + max_overflow`.
+4. **Shedding is the overload policy.** `sfh_requests_shed_total` rising means
    "add replicas", not "raise the cap"; a bigger cap only lengthens the queue.
-4. **The pipeline is not the first bottleneck** at this size; worker count can
+5. **The pipeline is not the first bottleneck** at this size; worker count can
    stay at 1–2 until the outbox age metric says otherwise.
 
 ## What breaks first at 10k / 100k / 1M
@@ -162,3 +172,16 @@ the global subtree). Trees never merge across owners, so each consumer's outer q
 is already owner-scoped; the fix when multi-tenant volume arrives is either a partial
 index on `folders (deleted_at)` or an owner-scoped seed parameter for the read-only
 consumers. At the current scale both are unnecessary.
+
+A second one, found by reading the code during the battle test rather than by a
+failure: `FileRepository.select_expired_pending` has **no LIMIT**, so one
+`sweep_once` pass reaps every abandoned `pending_upload` row, one S3 `DELETE`
+plus one short transaction each. Normal volume is a few hundred rows
+(`upload_expires_at` is 15 min out, so the sweep sees ~15 minutes of abandoned
+inits), and the task's 90 s soft limit catches the pathological case — it is
+retried and resumes, so nothing is lost. But after a long outage, tens of
+thousands of rows would be reaped in 90 s slices, and the fix is the same one
+the purge path already uses: a `LIMIT` (e.g. `PURGE_BATCH_SIZE`) with the next
+sweep picking up the rest. Not fixed here because it has never been the
+bottleneck and a code change at the end of a load-test pass would invalidate
+the build every measurement in this pass was taken on.

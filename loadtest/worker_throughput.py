@@ -51,11 +51,10 @@ async def _wait_out_429(resp: httpx.Response) -> None:
 
 
 async def _one_upload(
-    client: httpx.AsyncClient, tokens: list[str], slot: int
+    client: httpx.AsyncClient, tokens: list[str], slot: int, size_bytes: int
 ) -> str:
     headers = {"Authorization": f"Bearer {tokens[slot % len(tokens)]}"}
-    size = 8 * 1024
-    body = uuid.uuid4().bytes + os.urandom(size - 16)
+    body = uuid.uuid4().bytes + os.urandom(size_bytes - 16)
     while True:
         init = await client.post(
             "/files/init",
@@ -102,7 +101,10 @@ async def main(manifest: dict[str, Any], args: argparse.Namespace) -> None:
 
         async def guarded(slot: int) -> tuple[str, int]:
             async with sem:
-                return await _one_upload(client, tokens, slot), slot
+                return (
+                    await _one_upload(client, tokens, slot, args.size * 1024),
+                    slot,
+                )
 
         uploaded = await asyncio.gather(*(guarded(i) for i in range(args.files)))
         file_ids = [fid for fid, _ in uploaded]
@@ -115,10 +117,19 @@ async def main(manifest: dict[str, Any], args: argparse.Namespace) -> None:
         while pending and time.time() < deadline:
             await asyncio.sleep(5.0)
             for fid, slot in list(pending.items()):
-                resp = await client.get(
-                    f"/files/{fid}",
-                    headers={"Authorization": f"Bearer {tokens[slot % len(tokens)]}"},
-                )
+                try:
+                    resp = await client.get(
+                        f"/files/{fid}",
+                        headers={
+                            "Authorization": f"Bearer {tokens[slot % len(tokens)]}"
+                        },
+                    )
+                except httpx.TransportError:
+                    # uvicorn closes an idle keep-alive connection after 5 s and
+                    # this loop sleeps 5 s, so reusing the socket races the
+                    # close (httpx.RemoteProtocolError). One dropped connection
+                    # is not a stuck file - retry on the next tick.
+                    continue
                 if resp.status_code == 429:
                     # Polling 200 files every 5 s is 2 400 req/min spread over
                     # 8 accounts; a burst can still clip one bucket.
@@ -142,6 +153,12 @@ if __name__ == "__main__":
     parser.add_argument("--files", type=int, default=200)
     parser.add_argument("--workers", type=int, required=True, help="label only")
     parser.add_argument("--timeout", type=float, default=900.0)
+    parser.add_argument(
+        "--size",
+        type=int,
+        default=8,
+        help="file size in KiB (a bigger file widens the 'processing' window)",
+    )
     cli = parser.parse_args()
     asyncio.run(
         main(json.loads(MANIFEST_PATH.read_text(encoding="utf-8")), cli)

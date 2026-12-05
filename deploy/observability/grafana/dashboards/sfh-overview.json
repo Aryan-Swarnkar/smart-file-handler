@@ -241,6 +241,44 @@
       ],
       "title": "Unpublished outbox rows",
       "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "sfh-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 29},
+      "id": 13,
+      "options": {"legend": {"calcs": [], "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "sfh-prometheus"},
+          "editorMode": "code",
+          "expr": "sum(rate(sfh_requests_shed_total[5m]))",
+          "legendFormat": "shed",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Requests shed by admission control",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "sfh-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 29},
+      "id": 14,
+      "options": {"legend": {"calcs": [], "displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {
+          "datasource": {"type": "prometheus", "uid": "sfh-prometheus"},
+          "editorMode": "code",
+          "expr": "sum(rate(sfh_db_pool_timeouts_total[5m]))",
+          "legendFormat": "pool timeouts",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Requests refused by a pool timeout",
+      "type": "timeseries"
     }
   ],
   "refresh": "15s",

@@ -281,6 +281,11 @@ users; the numbers above cover the whole capture.)
 
 ## 10. Not run in this pass
 
+> **Update (Phase 13):** everything in this section has since been measured —
+> stress knee in `docs/BATTLE_TEST.md` §3, the 2 h soak in §4, preset M in §5
+> and the restore drill at 10× this corpus in §6. The text below is kept as the
+> Phase 12 record of what was and was not known at the time.
+
 - **Stress (knee sweep to 2 000 users)** and **2 h soak**: the harness targets
   exist (`stress`, `soak`), but this host suspended twice mid-run during the
   session, and a 24-minute step profile or a 2-hour soak is not meaningful on a

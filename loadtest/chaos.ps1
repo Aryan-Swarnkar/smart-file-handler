@@ -79,11 +79,11 @@ function Wait-Until([scriptblock]$Condition, [int]$Seconds, [string]$What) {
   return $false
 }
 
-function Start-Bench([int]$Count) {
+function Start-Bench([int]$Count, [int]$SizeKb = 8) {
   $log = Join-Path $Results ("chaos-bench-" + [guid]::NewGuid().ToString("N").Substring(0, 6) + ".log")
-  $cmd = "uv run python loadtest/worker_throughput.py --files $Count --workers 1 --timeout 900 *> '$log'"
+  $cmd = "uv run python loadtest/worker_throughput.py --files $Count --workers 1 --size $SizeKb --timeout 900 *> '$log'"
   $script:Bench = Start-Process pwsh -ArgumentList "-NoProfile", "-Command", $cmd -PassThru -WindowStyle Hidden
-  Write-Host "bench started: $Count files (log: $log)"
+  Write-Host "bench started: $Count files x ${SizeKb}KiB (log: $log)"
   return $log
 }
 
@@ -138,28 +138,38 @@ foreach ($s in @($Scenario)) {
     }
 
     "worker" {
-      Write-Step "worker: SIGKILL mid-task, restart, expect redelivery via visibility timeout"
+      Write-Step "worker: SIGKILL mid-task, restart, expect broker redelivery"
       # Deterministic in-flight kill: park the second worker so only worker-1
-      # can claim, wait for a `processing` row, freeze worker-1 (the row cannot
-      # finish while it is paused), then SIGKILL. Without the pause the task
-      # often completes in the ~1 s between observing it and killing the box.
+      # can claim, upload 4 MiB files so `processing` lasts long enough to see,
+      # then freeze worker-1 the instant a row is caught (a paused container
+      # cannot finish the task), and SIGKILL it. Docker thaws a paused container
+      # to deliver SIGKILL, verified before this script shipped.
       docker stop sfh-load-worker-2 | Out-Null
-      $log = Start-Bench $Files
-      $started = Wait-Until {
-        [int](Q "SELECT count(*) FROM files WHERE status = 'processing'") -gt 0
-      } 40 "a file to start processing"
-      Check $started "a task is running before the kill"
-      docker pause sfh-load-worker-1 | Out-Null
+      $log = Start-Bench $Files 4096
+      $deadline = (Get-Date).AddSeconds(90)
+      $started = $false
+      while ((Get-Date) -lt $deadline) {
+        if ([int](Q "SELECT count(*) FROM files WHERE status = 'processing'") -gt 0) {
+          docker pause sfh-load-worker-1 | Out-Null
+          $started = $true
+          break
+        }
+        Start-Sleep -Milliseconds 100
+      }
+      Check $started "a task was caught in flight and frozen"
       Start-Sleep -Seconds 2
       $inflight = [int](Q "SELECT count(*) FROM files WHERE status = 'processing'")
-      Check ($inflight -gt 0) "the task is frozen in flight (rows=$inflight)"
+      Check ($inflight -gt 0) "the task is still in flight after 2 s frozen (rows=$inflight)"
       docker kill sfh-load-worker-1 | Out-Null
       docker start sfh-load-worker-1 | Out-Null
       docker start sfh-load-worker-2 | Out-Null
-      # acks_late + visibility_timeout=300: the unacked task is redelivered.
+      # Two independent mechanisms can redeliver: reject_on_worker_lost when the
+      # process dies (fast, observed ~20 s) and the 300 s broker visibility
+      # timeout if the broker never sees the disconnect. Either is correct; the
+      # assertion is that every file still reaches a terminal state.
       Wait-Bench 900
       Check ((Last-BenchLine) -match "stuck=0") "redelivery finished every file: $(Last-BenchLine)"
-      $stuck = [int](Q "SELECT count(*) FROM files WHERE status = 'processing' AND updated_at < now() - interval '5 minutes'")
+      $stuck = [int](Q "SELECT count(*) FROM files WHERE status = 'processing' AND created_at < now() - interval '5 minutes'")
       Check ($stuck -eq 0) "no file left processing for more than 5 minutes (rows=$stuck)"
     }
 
@@ -258,7 +268,7 @@ foreach ($s in @($Scenario)) {
 
     "all" {
       foreach ($inner in @("relay", "db", "redis", "s3", "sigterm", "worker")) {
-        & $MyInvocation.MyCommand.Path -Scenario $inner -Files $Files
+        & $PSCommandPath -Scenario $inner -Preset $Preset -Files $Files
         if ($LASTEXITCODE -ne 0) { $script:Failures += "scenario $inner failed" }
       }
     }
@@ -269,7 +279,7 @@ Write-Step "restore the stack"
 # A failed scenario must not leave a container parked: the next run (and the
 # dev stack) expects everything up.
 docker unpause sfh-load-worker-1 2>$null | Out-Null
-foreach ($c in @("sfh-load-api", "sfh-load-worker-1", "sfh-load-worker-2", "sfh-load-relay", $Pg, $Redis, $S3)) {
+foreach ($c in @("sfh-load-api", "sfh-load-worker-1", "sfh-load-worker-2", "sfh-load-relay", "sfh-load-beat", $Pg, $Redis, $S3)) {
   docker start $c 2>$null | Out-Null
 }
 $healthy = Wait-Until { (ApiCode "/readyz") -eq 200 } 120 "readyz after the chaos run"

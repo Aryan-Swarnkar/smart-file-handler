@@ -8,6 +8,7 @@ Scope note: redis + postgres (P0/P1); storage (S3) joined in P3.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Request, status
@@ -16,6 +17,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import text
 
+from app.core.config import get_settings
 from app.core.ops import require_ops_access
 from app.db.session import session_factory
 
@@ -35,6 +37,10 @@ async def readyz(request: Request) -> JSONResponse:
     require_ops_access(request)
     checks: dict[str, str] = {}
     ok = True
+    # Each dependency gets a probe-sized budget. Without it a hung dependency
+    # makes /readyz itself hang (23.5 s measured with S3 stopped), which is
+    # exactly what a readiness probe cannot afford.
+    budget = get_settings().READINESS_CHECK_TIMEOUT_SECONDS
 
     redis: Redis | None = getattr(request.app.state, "redis", None)
     if redis is None:
@@ -42,15 +48,17 @@ async def readyz(request: Request) -> JSONResponse:
         ok = False
     else:
         try:
-            await redis.ping()
+            await asyncio.wait_for(redis.ping(), timeout=budget)
             checks["redis"] = "up"
-        except (RedisError, OSError):
+        except (TimeoutError, RedisError, OSError):
             checks["redis"] = "down"
             ok = False
 
     try:
         async with session_factory() as session:
-            await session.execute(text("SELECT 1"))
+            await asyncio.wait_for(
+                session.execute(text("SELECT 1")), timeout=budget
+            )
         checks["db"] = "up"
     except OSError:
         checks["db"] = "down"
@@ -65,7 +73,7 @@ async def readyz(request: Request) -> JSONResponse:
         ok = False
     else:
         try:
-            await storage.ping()
+            await asyncio.wait_for(storage.ping(), timeout=budget)
             checks["s3"] = "up"
         except Exception:
             checks["s3"] = "down"

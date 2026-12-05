@@ -35,6 +35,15 @@ admission control. `/readyz` returns `503` and names the failing dependency:
 `/metrics` and detailed `/readyz` are bearer-gated when `OPS_TOKEN` is set
 (required in production, open on the loopback-bound dev stack).
 
+**Alert rules ship with the overlay.** `deploy/observability/rules/sfh-alerts.yml`
+encodes the thresholds in §2 (API/relay/worker down, stalled outbox, queue
+backlog, terminal job failures, unexpected 5xx, pool timeouts, sustained
+shedding). Prometheus evaluates them every 30 s and shows firing alerts at
+`http://127.0.0.1:9090/alerts`; the `for:` durations are chosen so a burst of
+503s during a spike does not page anyone, while a quarter of an hour of
+shedding does. No Alertmanager is shipped — routing (who gets paged) is a
+deployment decision, and the rules work without one.
+
 ## 2. Signal → meaning → action
 
 | Signal | Healthy | Meaning | Action |
@@ -116,9 +125,12 @@ docker compose logs --since 10m --tail 80 worker
 
 `/readyz` shows `"s3": "down"`. Presigned URL generation is local and keeps
 working; actual PUT/GET fails. Timeouts are bounded (`S3_CONNECT_TIMEOUT`,
-`S3_READ_TIMEOUT`) so requests fail instead of pinning connections. Do not
-restart the API — it is not the problem. Check the container, then re-run
-`/readyz`.
+`S3_READ_TIMEOUT`) so requests fail instead of pinning connections. The probe
+itself is bounded too (`READINESS_CHECK_TIMEOUT_SECONDS`, default 2 s): with
+the store stopped behind Docker's proxy the TCP connect still succeeds and the
+request hangs, so before that budget existed `/readyz` took 23.5 s to say
+`s3: down`. Do not restart the API — it is not the problem. Check the
+container, then re-run `/readyz`.
 
 ### 3.6 Redis outage
 
@@ -217,3 +229,16 @@ bucket `smart-file-handler-load`, API on `:8010`.
 .\loadtest\run.ps1 smoke
 .\loadtest\run.ps1 down      # containers only; the database and volume remain
 ```
+
+Failure injection against this stack (kills real containers while uploads are in
+flight, then checks the database):
+
+```powershell
+.\loadtest\chaos.ps1 -Scenario relay     # also: worker | db | redis | s3 | sigterm | all
+.\loadtest\chaos.ps1 -Scenario all -Preset s
+```
+
+The `db`, `redis` and `s3` scenarios stop the **shared** containers for a few
+seconds, so the dev API blips too. Sessions survive — tokens live in the
+database, not in a process — and the script restores every container at the
+end, including after a failure.

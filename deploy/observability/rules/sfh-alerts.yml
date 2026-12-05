@@ -1,0 +1,118 @@
+# Prometheus alerting rules for smart-file-handler.
+#
+# Every rule below maps to one row of docs/RUNBOOK.md §2 "signal → meaning →
+# action": the threshold is the same number the runbook tells a human to act
+# on, so an alert and a page turn into the same next step.
+#
+# Deliberate choices:
+#   * `503` is EXCLUDED from the 5xx ratio. Admission control and DB pool
+#     timeouts answer 503 by design under overload; that is capacity pressure
+#     (own rules, warning) and not an error (page). A 500 is always a bug.
+#   * Shedding is measured as a RATE over 15 minutes, not as a nonzero counter:
+#     a single burst of 503s is the admission gate doing its job, continuous
+#     shedding for a quarter of an hour means "add replicas".
+#   * Absent series (`up == 0`) fire instead of staying silent: a relay that is
+#     down publishes nothing, and an empty outbox graph would otherwise look
+#     healthy.
+#
+# Load in production by pointing Prometheus at this file; the dev overlay
+# already mounts it (docker-compose.observability.yml).
+groups:
+  - name: sfh-availability
+    interval: 30s
+    rules:
+      - alert: SfhApiDown
+        expr: 'up{job="api"} == 0'
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'API is not being scraped'
+          description: 'api:8000 has been down for 2m. Every request fails; check the container and /readyz.'
+          runbook_url: 'docs/RUNBOOK.md#0-sixty-second-triage'
+
+      - alert: SfhRelayDown
+        expr: 'up{job="relay"} == 0'
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Outbox relay is down'
+          description: 'Nothing bridges DB state to Celery: uploads stay `uploaded`, sweeps stop. Outbox rows are safe on disk; restart the relay.'
+          runbook_url: 'docs/RUNBOOK.md#33-outbox-lag-files-stuck-in-uploaded'
+
+      - alert: SfhWorkerDown
+        expr: 'up{job="worker"} == 0'
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Pipeline worker is down'
+          description: 'Scan/label/purge work is not being consumed. The queue grows and the outbox stops draining behind it.'
+          runbook_url: 'docs/RUNBOOK.md#34-files-stuck-in-processing'
+
+  - name: sfh-pipeline
+    interval: 30s
+    rules:
+      - alert: SfhOutboxStalled
+        expr: 'sfh_outbox_oldest_unpublished_age_seconds > 120'
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Oldest outbox event is older than 2 minutes'
+          description: 'The relay is alive but not publishing (broker unreachable, or a poison row retrying). Files are not stuck in the DB, only delayed.'
+          runbook_url: 'docs/RUNBOOK.md#33-outbox-lag-files-stuck-in-uploaded'
+
+      - alert: SfhQueueBacklog
+        expr: 'sfh_celery_queue_depth > 1000'
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Celery queue depth above 1 000 for 15 minutes'
+          description: 'Consumption is slower than production. Add workers or investigate one slow task class before raising concurrency.'
+          runbook_url: 'docs/RUNBOOK.md#34-files-stuck-in-processing'
+
+      - alert: SfhJobFailures
+        expr: 'sum(increase(sfh_job_failures_total[1h])) > 5'
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'More than 5 terminal job failures in the last hour'
+          description: 'Terminal failures mean files marked `failed` after retries. Check `sfh_job_failures_total` by task and reason, then the worker log.'
+          runbook_url: 'docs/RUNBOOK.md#34-files-stuck-in-processing'
+
+  - name: sfh-capacity
+    interval: 30s
+    rules:
+      - alert: SfhServerErrors
+        expr: 'sum(rate(sfh_http_requests_total{status=~"5..",status!="503"}[5m])) / clamp_min(sum(rate(sfh_http_requests_total[5m])), 0.001) > 0.01'
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'More than 1% unexpected 5xx'
+          description: '5xx excluding the deliberate 503s. This is a bug or a dependency failure, not load: check the API log for the request ids.'
+          runbook_url: 'docs/RUNBOOK.md#0-sixty-second-triage'
+
+      - alert: SfhPoolExhausted
+        expr: 'increase(sfh_db_pool_timeouts_total[10m]) > 0'
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Requests are timing out on the DB pool'
+          description: 'Every timeout is a `503 server_busy`. Either the database is slow (check pg_stat_activity for idle-in-transaction) or the pool is too small for the concurrency.'
+          runbook_url: 'docs/RUNBOOK.md#32-database-saturation'
+
+      - alert: SfhSheddingSustained
+        expr: 'sum(rate(sfh_requests_shed_total[5m])) > 0'
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Admission control has been shedding for 15 minutes'
+          description: 'One process serves ~50 req/s. Sustained shedding is the signal to add API replicas, NOT to raise MAX_IN_FLIGHT_REQUESTS (that only lengthens the queue).'
+          runbook_url: 'docs/RUNBOOK.md#31-overload-shedding-and-p95-rising'

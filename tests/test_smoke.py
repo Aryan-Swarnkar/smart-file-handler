@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+
+import pytest
 from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
 
+from app.core.config import get_settings
 from app.main import create_app
 
 
@@ -56,6 +61,41 @@ async def test_readyz_reports_redis_down() -> None:
             resp = await ac.get("/readyz")
     assert resp.status_code == 503
     assert resp.json()["checks"]["redis"] == "down"
+
+
+async def test_readyz_bounds_a_hanging_storage_ping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hung dependency must not hang the probe.
+
+    Measured live: with object storage stopped behind Docker's userland proxy
+    the TCP connect still succeeds and the request hangs, so /readyz took 23.5 s
+    to report `s3: down`. A readiness probe cannot afford that; the budget turns
+    it into a prompt 503 that names the dependency.
+    """
+
+    class HangingStorage:
+        async def ping(self) -> None:
+            await asyncio.sleep(30)
+
+    monkeypatch.setenv("READINESS_CHECK_TIMEOUT_SECONDS", "0.2")
+    get_settings.cache_clear()
+    app = create_app()
+    try:
+        async with app.router.lifespan_context(app):
+            app.state.storage = HangingStorage()
+            transport = ASGITransport(app=app)
+            async with AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as ac:
+                started = time.monotonic()
+                resp = await ac.get("/readyz")
+                elapsed = time.monotonic() - started
+    finally:
+        get_settings.cache_clear()
+    assert resp.status_code == 503
+    assert resp.json()["checks"]["s3"] == "down"
+    assert elapsed < 3.0
 
 
 async def test_readyz_accepts_incoming_request_id(client: AsyncClient) -> None:

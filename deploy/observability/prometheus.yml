@@ -2,6 +2,12 @@ global:
   scrape_interval: 15s
   evaluation_interval: 15s
 
+# Thresholds come from docs/RUNBOOK.md §2, one rule per "signal → action" row.
+# No Alertmanager is shipped (that is a routing decision for the deployment
+# step); firing alerts are visible at /alerts and in Grafana's alert panel.
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
 scrape_configs:
   # API: request latency/counters, in-flight, DB pool, rate limiting, quota.
   # `/metrics` is bearer-gated when OPS_TOKEN is set. This file is the DEV

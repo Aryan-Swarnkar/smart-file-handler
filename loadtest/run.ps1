@@ -1,7 +1,7 @@
 # Load-test driver for Phase 12 (Windows host; `make` is not installed here).
 #
 #   .\loadtest\run.ps1 seed      [-Preset s|m|l]   drop/recreate the *_load DB, migrate, COPY
-#   .\loadtest\run.ps1 up                          start load api + worker + relay (compose)
+#   .\loadtest\run.ps1 up            [-Workers 1|2|4]  start load api + workers + relay + beat
 #   .\loadtest\run.ps1 down                        remove the load containers
 #   .\loadtest\run.ps1 smoke                      20 users, 45 s     (wiring check)
 #   .\loadtest\run.ps1 load                       1000 users, 24 min (ramp 5/s, 20 min hold)
@@ -75,6 +75,13 @@ function Start-Worker {
   docker compose run -d --name "sfh-load-worker-$Index" @EnvArgs worker | Out-Null
 }
 
+function Start-Beat {
+  # The sweeper (stuck rows, expired pending uploads, idempotency keys) must
+  # run in the load stack too, otherwise a soak measures a system that never
+  # reclaims anything. Separate container, same failure domain rule as prod.
+  docker compose run -d --name sfh-load-beat @EnvArgs beat | Out-Null
+}
+
 switch ($Action) {
   "help" {
     Get-Content $PSCommandPath | Select-Object -First 22
@@ -89,15 +96,16 @@ switch ($Action) {
 
   "up" {
     docker compose run -d --name sfh-load-api -p "127.0.0.1:${ApiPort}:8000" @EnvArgs api | Out-Null
-    Start-Worker -Index 1
+    for ($i = 1; $i -le $Workers; $i++) { Start-Worker -Index $i }
     docker compose run -d --name sfh-load-relay @EnvArgs relay | Out-Null
+    Start-Beat
     Wait-Ready
     docker ps --filter "name=sfh-load-" --format "{{.Names}}  {{.Status}}"
     break
   }
 
   "down" {
-    foreach ($name in @("sfh-load-api", "sfh-load-relay", "sfh-load-worker-1", "sfh-load-worker-2", "sfh-load-worker-3", "sfh-load-worker-4")) {
+    foreach ($name in @("sfh-load-api", "sfh-load-relay", "sfh-load-beat", "sfh-load-worker-1", "sfh-load-worker-2", "sfh-load-worker-3", "sfh-load-worker-4")) {
       docker rm -f $name 2>$null | Out-Null
     }
     Write-Host "load containers removed"

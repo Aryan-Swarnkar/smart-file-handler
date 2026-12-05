@@ -1,5 +1,7 @@
 # smart-file-handler
 
+[![CI](https://github.com/Aryan-Swarnkar/smart-file-handler/actions/workflows/ci.yml/badge.svg)](https://github.com/Aryan-Swarnkar/smart-file-handler/actions/workflows/ci.yml)
+
 Async, Drive-style file backend: folders with inherited permissions, sharing by
 grant and public link, quotas, and an outbox-driven scan/label pipeline. FastAPI
 + PostgreSQL 16 + Redis + Celery + S3-compatible object storage.
@@ -82,6 +84,20 @@ curl.exe http://127.0.0.1:8000/healthz
 curl.exe http://127.0.0.1:8000/readyz    # db / redis / storage detail
 ```
 
+Metrics dashboards, tracing and DB panels are an **overlay**, not a second
+project — `docker-compose.observability.yml` only adds services and refers to
+the base ones, so it must be combined with the base file:
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+```
+
+That brings up Prometheus, Grafana, Jaeger, postgres/redis exporters and
+cAdvisor on demand; the default `docker compose up` does not. Prometheus loads
+the alert rules in `deploy/observability/rules/sfh-alerts.yml` (the thresholds
+from [`docs/RUNBOOK.md`](docs/RUNBOOK.md)) and Grafana provisions the overview
+dashboard; firing alerts are listed at `http://127.0.0.1:9090/alerts`.
+
 ## Checks
 
 ```powershell
@@ -118,6 +134,25 @@ Two blocking jobs:
 
 Deployment (VPS, TLS, public URL) is deliberately **not** part of this workflow;
 the deliverable is a verified, reproducible image, not a hosted instance.
+
+## How ready is it?
+
+**91/100 for the agreed scope** (backend + CI, deployment excluded). The
+scorecard, the evidence behind each row and the exact reasons for the missing
+points are in [`docs/BATTLE_TEST.md`](docs/BATTLE_TEST.md) §10 — the short
+version:
+
+| Proved | Not proved |
+|---|---|
+| 450 tests, twice in CI; migrations round-trip | no browser/E2E suite, frontend untested |
+| 6 chaos scenarios, 30 assertions, 0 failures | no network partition, no multi-node failover |
+| 2 h soak at the knee: no 5xx, no drift, no backlog | one process on one host, generator co-resident |
+| 10× data sweep: p99 < 250 ms at 100k files | a single user owning 100k files |
+| restore: 184 020 rows, 0 mismatches | object storage is not in the dump; no PITR |
+| pip-audit clean, secret scan clean, MIT licence | images pinned by tag, not digest |
+
+With deployment counted — TLS, a public URL, alert routing, an off-host dump
+schedule — the same work scores about **76/100**.
 
 ## Backup and restore
 
@@ -161,7 +196,8 @@ Also available: `stress`, `spike`, `soak`, `depth` (access-check latency by
 folder depth), `sweep` (latency by dataset size), `workers` (pipeline
 throughput at 1/2/4 workers) and `authbench` (login cost plus an event-loop
 probe). Measured results and the optimisation log live in
-[`loadtest/REPORT.md`](loadtest/REPORT.md).
+[`loadtest/REPORT.md`](loadtest/REPORT.md); the chaos, stress, soak and
+supply-chain evidence is in [`docs/BATTLE_TEST.md`](docs/BATTLE_TEST.md).
 
 ## Configuration
 
@@ -204,6 +240,7 @@ committed; production refuses to start without a strong `SECRET_KEY` and an
 - [`docs/SECURITY.md`](docs/SECURITY.md) — threat model and deliberate trade-offs
 - [`docs/SCALING.md`](docs/SCALING.md) — capacity model and 10k/100k/1M plan
 - [`docs/RUNBOOK.md`](docs/RUNBOOK.md) — what to do when something looks wrong
+- [`docs/BATTLE_TEST.md`](docs/BATTLE_TEST.md) — chaos, stress, soak and supply-chain results
 - [`docs/WORKFLOW.md`](docs/WORKFLOW.md) — how the phases were built and tested
 - [`docs/adr/`](docs/adr/) — architecture decision records
 - [`PROGRESS.md`](PROGRESS.md) — what shipped in each phase, with evidence

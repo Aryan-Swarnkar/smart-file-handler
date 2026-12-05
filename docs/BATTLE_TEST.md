@@ -61,6 +61,11 @@ Green run `47286371992` on `7dd54e9`: `quality` 5.3 min (lint, types, suite
 123 s, suite 117 s, migration round-trip, artifact upload) and `images` 3.0 min
 (api 146 s + worker, from `uv.lock` with `--frozen`). Both jobs blocking.
 
+The battle-test commit itself (`6a2701e`, this document included) ran green
+again on the same gate: **run `47479010138`**, `quality` 4.1 min (suite 90 s,
+then 86 s for the flake-catch run, migration round-trip in 1 s, JUnit artifact
+uploaded) and `images` 1.5 min (api 52 s, worker 4 s from the layer cache).
+
 Note for the next person: the same 450 tests take ~40 minutes on this Windows
 host and ~2 minutes per run on the 2-core Linux runner. The difference is
 Defender scanning plus OneDrive sync on thousands of small temp files, not test
